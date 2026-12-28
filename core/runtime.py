@@ -1,0 +1,123 @@
+"""GUI-thread coordinator. Worker threads only publish observations and frames."""
+from copy import deepcopy
+from time import monotonic
+import psutil
+from PySide6.QtCore import QObject, QTimer, Slot, Qt
+from cameras.camera_manager import CameraManager
+from inference.inference_worker import InferenceWorker
+from core.session_service import SessionService
+from services.notification_service import NotificationService
+from services.exports import ExportQueue
+from services.enterprise_runtime import EnterpriseRuntime
+
+
+class Runtime(QObject):
+    def __init__(self, root, cfg, db, window):
+        super().__init__(window)
+        self.cfg = deepcopy(cfg)
+        self.db = db
+        self.window = window
+        self.cameras = CameraManager(self.cfg)
+        self.cameras.status.connect(self.camera_status)
+        self.notifications = NotificationService(window)
+        self.sessions = SessionService(self.cfg, db)
+        self.sessions.changed.connect(self.notifications.update)
+        self.sessions.failed.connect(window.fault)
+        self.exports = ExportQueue(db)
+        # This slot only schedules work and must also run during application shutdown.
+        self.sessions.finished.connect(self.exports.automatic, Qt.DirectConnection)
+        self.exports.failed.connect(window.fault)
+        self.exports.saved.connect(self.export_done)
+        window.export_requested.connect(self.exports.requested)
+        self.inference = InferenceWorker(root, self.cfg, self.cameras, self.sessions)
+        self.inference.model_status.connect(window.set_model)
+        self.inference.overlays.connect(self.overlay)
+        self.inference.failure.connect(window.fault)
+        self.inference.performance.connect(self.measured)
+        self.sampling = self.cfg["system"]["developer_mode"]
+        self.sample_time = monotonic()
+        self.last_inference = None
+        self.displayed = 0
+        if self.sampling:
+            self.process = psutil.Process()
+            psutil.cpu_percent()
+            window.metrics.show()
+        self.shown = {}
+        self.overlays = {}
+        self.labels = {}
+        self.timer = QTimer(self)
+        self.timer.setInterval(40)
+        self.timer.timeout.connect(self.render)
+        self.enterprise = EnterpriseRuntime(self)
+
+    def start(self):
+        self.exports.resume()
+        self.cameras.start()
+        self.inference.start()
+        self.timer.start()
+
+    @Slot(str)
+    def export_done(self, message):
+        self.window.statusBar().showMessage(message, 8000)
+
+    @Slot(str, list)
+    def overlay(self, name, boxes):
+        self.overlays[name] = boxes
+
+    @Slot(str, str, str)
+    def camera_status(self, name, status, details):
+        if status == 'Live' and hasattr(self.sessions, 'person_monitor'):
+            from datetime import datetime
+            self.enterprise.submit(self.sessions.person_monitor.health, name, status, datetime.now().astimezone())
+        if status != "Live":
+            self.overlays.pop(name, None)
+            self.inference.lost[name].set()
+            self.sessions.interrupt(name, status)
+        self.window.set_camera(name, status, details)
+
+    @Slot(float, float)
+    def measured(self, fps, latency):
+        self.last_inference = (monotonic(), fps, latency)
+
+    def metrics(self):
+        elapsed = monotonic() - self.sample_time
+        if elapsed < 1:
+            return
+        sources = self.cameras.stats()
+        cameras = "   ".join(f"{key.title()} {stats['fps']:.1f} fps" for key, stats in sources.items())
+        queue = sum(source["queue"] for source in sources.values())
+        dropped = sum(source["dropped"] for source in sources.values())
+        measured = "AI idle"
+        if self.last_inference and monotonic() - self.last_inference[0] < 3:
+            _, fps, ms = self.last_inference
+            measured = f"AI {fps:.1f} fps   {ms:.0f} ms"
+        rss = self.process.memory_info().rss / (1024**2)
+        self.window.metrics.setText(
+            f"{cameras}    •    {measured}    •    UI {self.displayed / elapsed:.1f} fps    •    "
+            f"CPU {psutil.cpu_percent():.0f}%    RAM {rss:.0f} MiB    •    Dropped {dropped}    Queue {queue}/{len(sources)}")
+        self.sample_time = monotonic()
+        self.displayed = 0
+
+    def render(self):
+        refreshed = False
+        for name in self.cfg["cameras"]:
+            latest = self.cameras.latest(name)
+            if latest is not None and self.shown.get(name) != latest[0]:
+                self.shown[name] = latest[0]
+                boxes = [(*b[:4], self.labels.get(b[4], b[4])) for b in self.overlays.get(name, [])]
+                self.window.set_frame(name, latest[2], boxes)
+                regions = self.window.enterprise.regions
+                if regions.isVisible() and regions.camera.currentText() == name:
+                    regions.canvas.set_frame(latest[2])
+                refreshed = True
+        if self.sampling:
+            self.displayed += int(refreshed and self.window.stack.currentIndex() in (0, 3))
+            self.metrics()
+
+    def stop(self):
+        self.timer.stop()
+        self.enterprise.stop()
+        self.inference.stop()
+        self.cameras.stop()
+        self.sessions.stop()
+        self.exports.stop()

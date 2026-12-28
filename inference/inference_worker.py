@@ -1,0 +1,199 @@
+"""One model owner, two independent trackers, bounded handoff to session processing."""
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from datetime import datetime
+import logging
+import os
+from threading import Event
+from time import monotonic
+
+import numpy as np
+from PySide6.QtCore import QThread, Signal
+
+from inference.person_detector import PersonDetector
+from inference.person_tracker import PersonTracker
+from inference.id_card_detector import IDCardDetector
+from inference.face_detector import FaceDetector
+from inference.door_detector import DoorDetector
+from engines.entrance_engine import EntranceEngine, center, contains
+
+
+@dataclass(slots=True)
+class Observation:
+    time: datetime
+    frame: np.ndarray
+    tracks: dict = field(default_factory=dict)
+    confirmed: dict = field(default_factory=dict)
+    detections: list = field(default_factory=list)
+    cards: list = field(default_factory=list)
+    faces: list = field(default_factory=list)
+    door: str | None = None
+    valid: bool = True
+    card_available: bool = False
+    face_available: bool = False
+
+
+class InferenceWorker(QThread):
+    model_status = Signal(str, str)
+    overlays = Signal(str, list)
+    failure = Signal(str)
+    performance = Signal(float, float)
+
+    def __init__(self, root, cfg, cameras, sessions=None):
+        super().__init__()
+        self.root, self.cfg, self.cameras = root, cfg, cameras
+        self.sessions = sessions
+        self.stopping = Event()
+        self.models = {}
+        self.tracker = None
+        self.entrance = EntranceEngine(cfg)
+        self.captured = {}
+        self.lost = {name: Event() for name in cfg["cameras"]}
+        self.setObjectName("cpu-inference")
+
+    def load(self):
+        for name, factory in (("person", PersonDetector), ("id_card", IDCardDetector),
+                              ("face", FaceDetector), ("door", DoorDetector)):
+            if self.stopping.is_set():
+                return
+            try:
+                model = factory(self.root, self.cfg)
+                if model.status == "Loaded":
+                    if name == "person":
+                        self.tracker = PersonTracker(self.cfg)
+                    self.models[name] = model
+                status = model.status
+            except Exception as exc:
+                logging.error("Cannot initialize %s (%s)", name, type(exc).__name__)
+                status = "Loading failed"
+            self.model_status.emit(name, status)
+        if "person" in self.models:
+            # Ultralytics selects a new OpenMP thread count during model setup.
+            # Leave capacity for decoding, storage and the GUI on compact CPUs.
+            import torch
+            torch.set_num_threads(max(1, min(4, (os.cpu_count() or 2) - 1)))
+
+    def detect(self, name, image):
+        detector = self.models.get(name)
+        if detector is None:
+            return None
+        try:
+            return detector.detect(image)
+        except Exception as exc:
+            logging.error("Inference failed for %s (%s)", name, type(exc).__name__)
+            self.model_status.emit(name, "Loading failed")
+            del self.models[name]
+            return None
+
+    def observe(self, frames, tracking):
+        observations = {}
+        futures = {}
+        for name, (_, stamp, frame) in frames.items():
+            if self.lost[name].is_set():
+                self.lost[name].clear()
+                if self.tracker is not None:
+                    self.tracker.reset(name)
+                if name == "entrance":
+                    self.entrance.reset(self.entrance.count)
+            detections = self.detect("person", frame)
+            observations[name] = Observation(stamp, frame, valid=detections is not None)
+            if detections is not None:
+                observations[name].detections = detections
+                futures[name] = tracking.submit(self.tracker.update, name, detections, frame.shape)
+        if "vault" in observations:
+            vault = observations["vault"]
+            vault.door = self.detect("door", vault.frame)
+        for name, future in futures.items():
+            observations[name].tracks = future.result()
+        entrance = observations.get("entrance")
+        if entrance and entrance.valid:
+            self.presentation(entrance)
+        for obs in observations.values():
+            if obs.valid and obs.tracks:
+                obs.cards = self.detect('id_card', obs.frame) or []
+                obs.faces = self.detect('face', obs.frame) or []
+                obs.card_available = 'id_card' in self.models
+                obs.face_available = 'face' in self.models
+        return observations
+
+    def presentation(self, obs):
+        shape = obs.frame.shape
+        obs.confirmed = self.entrance.observe(obs.time, obs.tracks, shape)
+        obs.tracks = self.entrance.visible.copy()
+        zone = self.cfg["roi"]["entrance"]["presentation"]
+        needed = set()
+        for pid, box in obs.confirmed.items():
+            if contains(zone, center(box, shape)):
+                needed.update({"card", "face"} - self.captured.get(pid, set()))
+        if needed:
+            # Card boxes also mask photographs while the person's face is pending.
+            obs.cards = self.detect("id_card", obs.frame) or []
+        if "face" in needed:
+            obs.faces = self.detect("face", obs.frame) or []
+
+    def show_tracks(self, observations):
+        for name, obs in observations.items():
+            boxes = [(*box, f'{name}:{key}') for key, box in obs.tracks.items()]
+            boxes.extend((*card[:4], 'ID card') for card in obs.cards)
+            boxes.extend((*face[:4], 'Face') for face in obs.faces)
+            self.overlays.emit(name, boxes)
+
+    def run(self):
+        try:
+            if self.sessions:
+                self.entrance.reset(self.sessions.initialize())
+            self.load()
+            with ThreadPoolExecutor(1, thread_name_prefix="bytetrack") as tracking:
+                self.loop(tracking)
+        except Exception as exc:
+            logging.error("Pipeline halted (%s)", type(exc).__name__)
+            self.failure.emit("Monitoring paused. Check model settings and storage, then restart.")
+
+    def loop(self, tracking):
+        interval = 1 / max(c.get('ai_fps', self.cfg['system']['inference_fps']) for c in self.cfg['cameras'].values())
+        last = 0
+        sampled = monotonic()
+        idle_tick = 0
+        count = 0
+        camera_due = {}
+        while not self.stopping.is_set():
+            if not self.cameras.synchronized and self.stopping.wait(max(0, last + interval - monotonic())):
+                break
+            frames = self.cameras.take()
+            if not self.cameras.synchronized:
+                now = monotonic()
+                frames = {k:v for k,v in frames.items() if now >= camera_due.get(k, 0)}
+                for camera in frames:
+                    camera_due[camera] = now + 1 / self.cfg['cameras'][camera].get('ai_fps', self.cfg['system']['inference_fps'])
+            if not frames:
+                if self.sessions and monotonic() >= idle_tick:
+                    self.sessions.cycle({})
+                    idle_tick = monotonic() + 0.2
+                self.stopping.wait(0.01)
+                continue
+            last = monotonic()
+            observations = self.observe(frames, tracking)
+            latency_ms = (monotonic() - last) * 1000
+            self.show_tracks(observations)
+            if self.sessions:
+                state = self.sessions.cycle(observations)
+                session = state["session"] if state else None
+                if session and session["status"] != "ACTIVE":
+                    self.entrance.reset()
+                    self.captured.clear()
+                elif session:
+                    self.captured = {
+                        p["id"]: {kind for kind in ("card", "face") if p[kind + "_path"]}
+                        for p in session["persons"]
+                    }
+            count += int(any(obs.valid for obs in observations.values()))
+            now = monotonic()
+            if now - sampled >= 1:
+                if count:
+                    self.performance.emit(count / (now - sampled), latency_ms)
+                sampled = now
+                count = 0
+
+    def stop(self):
+        self.stopping.set()
+        self.wait()

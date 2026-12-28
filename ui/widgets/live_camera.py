@@ -1,0 +1,198 @@
+"""Paint only the newest frame. Keep evidence pixels separate from the optional overlay."""
+from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, QSize, Qt
+from PySide6.QtGui import QColor, QImage, QLinearGradient, QPainter, QPainterPath, QPen, QPolygonF
+from PySide6.QtWidgets import QDialog, QFrame, QHBoxLayout, QLabel, QToolButton, QVBoxLayout, QWidget
+
+from ui.icons import icon
+
+
+class Viewport(QWidget):
+    def __init__(self, source):
+        super().__init__()
+        self.source = source
+        self.setMinimumHeight(122)
+        self.camera = icon("camera", "#97aec9", 36).pixmap(36)
+        self.people = icon("users", "#e6efff", 16).pixmap(16)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        mask = QPainterPath()
+        mask.addRoundedRect(QRectF(0, -10, self.width(), self.height() + 10), 10, 10)
+        p.setClipPath(mask)
+        grad = QLinearGradient(0, 0, self.width(), self.height())
+        grad.setColorAt(0, QColor("#1e334e"))
+        grad.setColorAt(1, QColor("#0e1c31"))
+        p.fillRect(self.rect(), grad)
+        image = self.source.image
+        if image.isNull():
+            self._empty(p)
+        else:
+            rect = QRect(QPoint(), image.size().scaled(self.size(), Qt.KeepAspectRatio))
+            rect.moveCenter(self.rect().center())
+            p.drawImage(rect, image)
+            if self.source.overlay.isChecked():
+                self._boxes(p, rect)
+        font = p.font()
+        font.setPixelSize(12)
+        p.setFont(font)
+        text = f"{self.source.visible} visible"
+        pill = QRect(12, self.height() - 37, p.fontMetrics().horizontalAdvance(text) + 44, 26)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(6, 18, 36, 175))
+        p.drawRoundedRect(pill, 6, 6)
+        p.drawPixmap(pill.x() + 9, pill.y() + 5, self.people)
+        p.setPen(Qt.white)
+        p.drawText(pill.adjusted(31, 0, 0, 0), Qt.AlignLeft | Qt.AlignVCenter, text)
+        p.end()
+
+    def _empty(self, p):
+        # An intentionally empty screen cannot be mistaken for a live image.
+        center = self.rect().center()
+        p.setPen(QPen(QColor(146, 178, 221, 14), 1))
+        for x in range(center.x() % 42, self.width(), 42):
+            p.drawLine(x, 0, x, self.height())
+        for y in range(center.y() % 42, self.height(), 42):
+            p.drawLine(0, y, self.width(), y)
+        p.setPen(QPen(QColor("#59718d"), 2))
+        for dx, dy in ((1, 1), (-1, 1), (-1, -1), (1, -1)):
+            x, y = center.x() + dx * 30, center.y() - 14 + dy * 23
+            p.drawLine(x, y, x - dx * 10, y)
+            p.drawLine(x, y, x, y - dy * 10)
+        p.drawPixmap(center.x() - 18, center.y() - 32, self.camera)
+        p.setPen(QColor("#c1cee3"))
+        p.drawText(0, center.y() + 16, self.width(), 21, Qt.AlignCenter, self.source.empty_text)
+
+    def _boxes(self, painter, rect):
+        painter.save()
+        painter.setClipRect(rect, Qt.IntersectClip)
+        sx = rect.width() / self.source.image.width()
+        sy = rect.height() / self.source.image.height()
+        for region in self.source.regions:
+            points = QPolygonF([QPointF(rect.x()+x*rect.width(),rect.y()+y*rect.height()) for x,y in region['points']])
+            painter.setPen(QPen(QColor('#ffd165'), 2))
+            painter.setBrush(Qt.NoBrush)
+            if len(points) == 2:
+                painter.drawLine(points[0], points[1])
+            elif len(points) >= 3:
+                painter.drawPolygon(points)
+            if points:
+                painter.drawText(points[0], region['kind'])
+        for x1, y1, x2, y2, label in self.source.boxes:
+            box = QRectF(rect.x() + x1 * sx, rect.y() + y1 * sy, (x2 - x1) * sx, (y2 - y1) * sy)
+            color = QColor("#52e5bb")
+            painter.setPen(QPen(color, 2))
+            painter.drawRect(box)
+            title = QRectF(box.x(), max(rect.top(), box.y() - 20),
+                           painter.fontMetrics().horizontalAdvance(str(label)) + 12, 20)
+            painter.fillRect(title, color)
+            painter.setPen(QColor("#081a30"))
+            painter.drawText(title, Qt.AlignCenter, str(label))
+        painter.restore()
+
+
+def _tool(symbol, tooltip):
+    button = QToolButton()
+    button.setIcon(icon(symbol))
+    button.setIconSize(QSize(16, 16))
+    button.setToolTip(tooltip)
+    button.setAccessibleName(tooltip)
+    button.setCursor(Qt.PointingHandCursor)
+    button.setStyleSheet("""
+        QToolButton { border: 0; padding: 6px; background: transparent; border-radius: 6px; }
+        QToolButton:hover, QToolButton:checked { background: #eaf2ff; }
+    """)
+    return button
+
+
+class LiveCamera(QFrame):
+    def __init__(self, title, overlay):
+        super().__init__()
+        self.setObjectName("card")
+        self.title = title
+        self._frame = None
+        self.image = QImage()
+        self.boxes = []
+        self.regions = []
+        self.visible = 0
+        self.empty_text = "Connecting to camera"
+        self.expanded = None
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(1, 1, 1, 1)
+        layout.setSpacing(0)
+        header = QHBoxLayout()
+        header.setContentsMargins(14, 6, 10, 6)
+        header.setSpacing(7)
+        label = QLabel(title)
+        label.setStyleSheet("font-weight: 650; font-size: 12px; letter-spacing: 0.6px;")
+        header.addWidget(label)
+        header.addStretch()
+        self.status = QLabel()
+        self.status.setTextFormat(Qt.PlainText)
+        header.addWidget(self.status, 0, Qt.AlignVCenter)
+        self.overlay = _tool("layers", "Show detection boxes")
+        self.overlay.setCheckable(True)
+        self.overlay.setChecked(overlay)
+        self.overlay.toggled.connect(self.repaint_views)
+        header.addWidget(self.overlay)
+        expand = _tool("expand", "Full screen")
+        expand.clicked.connect(self.fullscreen)
+        header.addWidget(expand)
+        self.viewport = Viewport(self)
+        layout.addLayout(header)
+        layout.addWidget(self.viewport, 1)
+        self.set_status("Connecting", "")
+
+    def set_status(self, status, details):
+        self.setToolTip(details)
+        if status == "Live":
+            fg, bg = "#047956", "#dcf9ee"
+        else:
+            self.image = QImage()
+            self._frame = None
+            self.boxes = []
+            self.visible = 0
+            self.empty_text = {
+                "Offline": "Camera disconnected", "Disabled": "Camera disabled",
+                "Connecting": "Connecting to camera", "Ended": "End of recording"
+            }.get(status, status)
+            fg, bg = ("#b4433d", "#fff0ed") if status == "Offline" else ("#52657a", "#edf2f8")
+        self.status.setText("●  " + status.upper())
+        self.status.setStyleSheet(f"color:{fg}; background:{bg}; border-radius:9px;"
+                                  "font-size:10px; font-weight:700; padding:3px 9px;")
+        self.repaint_views()
+
+    def set_frame(self, frame, boxes):
+        # Retain one immutable numpy buffer while the GUI thread paints its QImage view.
+        if not frame.flags.c_contiguous:
+            frame = frame.copy()
+        h, w = frame.shape[:2]
+        self.image = QImage(frame.data, w, h, frame.strides[0], QImage.Format_BGR888)
+        self._frame = frame
+        self.boxes = boxes or []
+        self.repaint_views()
+
+    def repaint_views(self):
+        self.viewport.update()
+        if self.expanded is not None:
+            self.expanded.update()
+
+    def fullscreen(self):
+        dialog = QDialog(self)
+        dialog.setWindowTitle(self.title)
+        layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(0, 0, 0, 0)
+        bar = QHBoxLayout()
+        bar.setContentsMargins(16, 5, 16, 5)
+        bar.addWidget(QLabel(self.title))
+        bar.addStretch()
+        close = _tool("close", "Close full screen (Esc)")
+        close.clicked.connect(dialog.reject)
+        bar.addWidget(close)
+        layout.addLayout(bar)
+        self.expanded = Viewport(self)
+        layout.addWidget(self.expanded, 1)
+        dialog.showFullScreen()
+        dialog.exec()
+        self.expanded = None
+        dialog.deleteLater()

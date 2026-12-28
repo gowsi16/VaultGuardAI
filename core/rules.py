@@ -1,0 +1,137 @@
+"""Declarative predicates only: no Python expressions or executable configuration."""
+from datetime import datetime, time
+import operator
+
+OPERATORS = {'Equal to': operator.eq, 'Not equal to': operator.ne,
+             'Greater than': operator.gt, 'Less than': operator.lt,
+             'Greater than or equal to': operator.ge, 'Less than or equal to': operator.le}
+FIELDS = ('person_count', 'occupancy', 'dwell', 'rfid_valid', 'card_visible', 'face_visible',
+          'credential_shortage', 'approaching', 'scanning', 'restricted', 'tracking_lost',
+          'camera_offline', 'reader_offline', 'unverified', 'unauthorized_movement')
+TRIGGERS = ('tick', 'person_detected', 'person_approaching', 'person_entered', 'person_exited',
+            'person_count_changed', 'rfid_detected', 'rfid_missing', 'rfid_invalid',
+            'id_card_visible', 'id_card_missing', 'face_visible', 'face_missing',
+            'dwell_time_exceeded', 'camera_disconnected', 'reader_disconnected',
+            'unauthorized_movement', 'tracking_lost')
+ACTIONS = ('notification', 'warning', 'critical', 'sound', 'snapshot', 'video', 'violation', 'review')
+
+
+def validate_rule(rule):
+    if rule['trigger'] not in TRIGGERS or rule['logic'] not in ('AND', 'OR'):
+        raise ValueError('Select a supported trigger and AND/OR condition mode.')
+    if not rule.get('conditions'):
+        raise ValueError('At least one condition is required.')
+    for c in rule['conditions']:
+        if c['field'] not in FIELDS or c['operator'] not in (*OPERATORS, 'Present', 'Missing', 'Inside ROI', 'Outside ROI'):
+            raise ValueError('Unsupported condition.')
+    for key in ('duration', 'grace', 'cooldown'):
+        if not isinstance(rule[key], (int, float)) or not 0 <= rule[key] <= 31536000:
+            raise ValueError('Durations must be between zero and one year.')
+    if not rule['actions'] or any(a not in ACTIONS for a in rule['actions']):
+        raise ValueError('Select at least one supported action.')
+    if rule['severity'] not in ('Information', 'Warning', 'High', 'Critical'):
+        raise ValueError('Invalid severity.')
+    schedule = rule.get('schedule', {})
+    for key in ('start', 'end'):
+        time.fromisoformat(schedule.get(key, '00:00' if key == 'start' else '23:59:59'))
+    if any(d not in range(7) for d in schedule.get('days', list(range(7)))):
+        raise ValueError('Schedule weekdays must be 0 through 6.')
+
+
+def matches(condition, context):
+    field, op = condition['field'], condition['operator']
+    value = context.get(field)
+    if op in ('Present', 'Inside ROI'):
+        return value is not None and bool(value)
+    if op in ('Missing', 'Outside ROI'):
+        return value is not None and not bool(value)
+    if value is None:
+        return False  # unavailable evidence is never asserted to be an observed absence
+    try:
+        return OPERATORS[op](value, condition.get('value'))
+    except TypeError:
+        return False
+
+
+def scheduled(rule, at):
+    s = rule.get('schedule', {})
+    if at.weekday() not in s.get('days', list(range(7))):
+        return False
+    start = time.fromisoformat(s.get('start', '00:00'))
+    end = time.fromisoformat(s.get('end', '23:59:59'))
+    current = at.time().replace(tzinfo=None)
+    return start <= current <= end if start <= end else current >= start or current <= end
+
+
+class RuleEngine:
+    def __init__(self, store):
+        self.store = store
+        self.reload()
+
+    def reload(self):
+        self.configured = self.store.configs('rules')
+        with self.store.db.connect() as db:
+            self.active_keys = {r[0] for r in db.execute('SELECT key FROM rule_latches')}
+
+    def evaluate(self, event, zone, camera, journey, context, at):
+        fired = []
+        for rule in self.configured:
+            if not rule['enabled'] or rule['zone_id'] != zone or rule.get('camera_id') not in ('', camera):
+                continue
+            if rule['trigger'] not in ('tick', event):
+                continue
+            checks = [matches(c, context) for c in rule['conditions']]
+            matched = scheduled(rule, at) and (all(checks) if rule['logic'] == 'AND' else any(checks))
+            zone_scope = all(c['field'] in ('occupancy', 'person_count', 'credential_shortage') for c in rule['conditions'])
+            key = '|'.join((rule['id'], str(rule['version']), zone if zone_scope else journey or camera or zone))
+            if not matched and key not in self.active_keys:
+                continue
+            with self.store.db.connect() as db:
+                latch = db.execute('SELECT * FROM rule_latches WHERE key=?', (key,)).fetchone()
+                if not matched:
+                    db.execute('DELETE FROM rule_latches WHERE key=?', (key,))
+                    self.active_keys.discard(key)
+                    continue
+                if not latch:
+                    db.execute('INSERT INTO rule_latches VALUES (?,?,NULL)', (key, at.isoformat()))
+                    self.active_keys.add(key)
+                    since, already = at, None
+                else:
+                    since, already = datetime.fromisoformat(latch['since']), latch['fired']
+                if already or (at - since).total_seconds() < rule['duration'] + rule['grace']:
+                    continue
+                # One firing per continuous violation; cooldown also spans clear/recur cycles.
+                last = db.execute('SELECT time FROM rule_evaluations WHERE rule_id=? AND '
+                                  'journey_id IS ? AND matched=1 ORDER BY time DESC LIMIT 1',
+                                  (rule['id'], journey)).fetchone()
+                if last and (at - datetime.fromisoformat(last[0])).total_seconds() < rule['cooldown']:
+                    continue
+                db.execute('UPDATE rule_latches SET fired=? WHERE key=?', (at.isoformat(), key))
+                db.execute('INSERT INTO rule_evaluations VALUES (?,?,?,?,?,?,?)',
+                           (self.store.uid(), at.isoformat(), rule['id'], rule['version'], journey, 1,
+                            self.store.json(context)))
+            fired.append(rule)
+        return fired
+
+
+def default_rules(zone):
+    specifications = [
+        ('RFID missing', 'tick', 'scanning', 'Equal to', True, 15, 'Warning',
+         [{'field': 'rfid_valid', 'operator': 'Equal to', 'value': False}]),
+        ('Unverified entry', 'person_entered', 'unverified', 'Equal to', True, 0, 'Critical', []),
+        ('Maximum occupancy', 'tick', 'occupancy', 'Greater than', 2, 0, 'High', []),
+        ('Minimum occupancy', 'tick', 'occupancy', 'Less than', 2, 15, 'Warning',
+         [{'field': 'occupancy', 'operator': 'Greater than', 'value': 0}]),
+        ('Dwell exceeded', 'tick', 'dwell', 'Greater than', 900, 0, 'High', []),
+        ('Possible tailgating', 'person_entered', 'credential_shortage', 'Greater than', 0, 0, 'High', []),
+        ('Camera offline', 'camera_disconnected', 'camera_offline', 'Equal to', True, 0, 'High', []),
+        ('Reader offline', 'reader_disconnected', 'reader_offline', 'Equal to', True, 0, 'High', []),
+        ('Restricted region', 'tick', 'restricted', 'Equal to', True, 0, 'High', []),
+        ('Unauthorized movement', 'unauthorized_movement', 'unauthorized_movement', 'Equal to', True, 0, 'High', []),
+        ('Invalid RFID', 'rfid_invalid', 'rfid_valid', 'Equal to', False, 0, 'High', []),
+    ]
+    for n, (name, trigger, field, op, value, grace, severity, extra) in enumerate(specifications):
+        yield dict(id=f'{zone}-R{n+1:02}', name=name, description=name, zone_id=zone,
+                   camera_id='', trigger=trigger, logic='AND', conditions=[dict(field=field, operator=op, value=value)] + extra,
+                   duration=0, grace=grace, cooldown=30, severity=severity,
+                   actions=['violation', 'snapshot'], evidence=True, schedule={}, enabled=True)

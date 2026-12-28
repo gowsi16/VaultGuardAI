@@ -1,0 +1,394 @@
+"""Local session journal and audited evidence links."""
+from datetime import datetime
+from core.occupancy_manager import occupied, seconds
+
+from PySide6.QtCore import QAbstractTableModel, QDate, QModelIndex, QRect, Qt, QTimer
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter
+from PySide6.QtWidgets import (
+    QAbstractItemView, QComboBox, QDateEdit, QDialog, QFrame, QHBoxLayout,
+    QHeaderView, QLabel, QLineEdit, QMessageBox, QPushButton, QStyle, QStyledItemDelegate,
+    QTableView, QTabWidget, QVBoxLayout, QWidget,
+)
+
+
+def timestamp(value, short=False):
+    if not value:
+        return "—"
+    return datetime.fromisoformat(value).strftime("%H:%M:%S" if short else "%d %b %Y  %H:%M:%S")
+
+
+def duration(seconds):
+    hours, rest = divmod(max(0, int(seconds)), 3600)
+    return f"{hours:02d}:{rest // 60:02d}:{rest % 60:02d}"
+
+
+STATUS_COLORS = {
+    "#08765b": ("DONE", "COMPLIANT", "COMPLETED"),
+    "#1d4ed8": ("ACTIVE", "IN PROGRESS"),
+    "#b42336": ("NON-COMPLIANT", "FAILED", "ALERT"),
+    "#b45309": ("SKIPPED",),
+    "#7e3db1": ("REVIEW REQUIRED", "INTERRUPTED"),
+}
+
+
+class StatusDelegate(QStyledItemDelegate):
+    def paint(self, painter, option, index):
+        value = index.data()
+        color = next((c for c, statuses in STATUS_COLORS.items() if value in statuses), "#65748a")
+        painter.save()
+        painter.setClipRect(option.rect)
+        if option.state & QStyle.StateFlag.State_Selected:
+            painter.fillRect(option.rect, QColor("#ecf3ff"))
+        painter.setPen(QColor("#edf1f7"))
+        painter.drawLine(option.rect.bottomLeft(), option.rect.bottomRight())
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        font = QFont(option.font)
+        font.setWeight(QFont.Weight.DemiBold)
+        font.setPixelSize(11)
+        painter.setFont(font)
+        width = min(QFontMetrics(font).horizontalAdvance(value) + 18, option.rect.width() - 4)
+        box = QRect(option.rect.left() + 2, option.rect.center().y() - 11, width, 23)
+        bg = QColor(color)
+        bg.setAlpha(23)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(bg)
+        painter.drawRoundedRect(box, 7, 7)
+        painter.setPen(QColor(color))
+        painter.drawText(box, Qt.AlignmentFlag.AlignCenter, value)
+        painter.restore()
+
+
+class Rows(QAbstractTableModel):
+    """Format only visible cells, including in long session histories."""
+
+    def __init__(self, columns, parent):
+        super().__init__(parent)
+        self.columns = columns
+        self.items = []
+
+    def rowCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self.items)
+
+    def columnCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self.columns)
+
+    def headerData(self, section, orientation, role):
+        if role == Qt.ItemDataRole.DisplayRole and orientation == Qt.Orientation.Horizontal:
+            return self.columns[section][0]
+
+    def data(self, index, role=Qt.ItemDataRole.DisplayRole):
+        if not index.isValid():
+            return None
+        row = self.items[index.row()]
+        _, key, _, style = self.columns[index.column()]
+        value = row.get(key)
+        if style == "link" and value:
+            if role == Qt.ItemDataRole.ForegroundRole:
+                return QColor("#2563eb")
+            if role == Qt.ItemDataRole.ToolTipRole:
+                return "Open evidence image"
+            if role == Qt.ItemDataRole.DisplayRole:
+                when = row.get(key.removesuffix("_path") + "_time")
+                return "View  " + timestamp(when, True) if when else "View image"
+        if role in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.ToolTipRole):
+            if style == "time":
+                return timestamp(value)
+            if style == "stay":
+                if value is not None and row.get("reliable"):
+                    return duration(value)
+                return "Uncertain" if row["direction"] == "EXIT" else "—"
+            return "—" if value is None or value == "" else str(value)
+
+    def replace(self, rows):
+        self.beginResetModel()
+        self.items = rows
+        self.endResetModel()
+
+
+class RecordsTable(QTableView):
+    def __init__(self, columns, empty, open_evidence=None):
+        super().__init__()
+        self.rows = Rows(columns, self)
+        self.setModel(self.rows)
+        self.empty = empty
+        self.open_evidence = open_evidence
+        self.setShowGrid(False)
+        self.setWordWrap(False)
+        self.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.verticalHeader().hide()
+        self.verticalHeader().setDefaultSectionSize(42)
+        header = self.horizontalHeader()
+        header.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        header.setMinimumSectionSize(65)
+        for index, (_, _, width, style) in enumerate(columns):
+            if width:
+                self.setColumnWidth(index, width)
+            else:
+                header.setSectionResizeMode(index, QHeaderView.ResizeMode.Stretch)
+            if style == "status":
+                self.setItemDelegateForColumn(index, StatusDelegate(self))
+        self.setStyleSheet("""
+            QTableView { border: 0; background: white; color: #253752; outline: 0;
+                         selection-background-color: #ecf3ff; selection-color: #1d4ed8; }
+            QTableView::item { border-bottom: 1px solid #edf1f7; padding-left: 6px; }
+            QHeaderView::section { background: #f6f8fc; color: #54647c; font-size: 12px;
+                                   font-weight: 600; border: 0; padding: 9px 8px; }
+        """)
+        if open_evidence:
+            self.setMouseTracking(True)
+            self.entered.connect(self._hover)
+            self.viewportEntered.connect(self.viewport().unsetCursor)
+            self.clicked.connect(self._open)
+
+    def _link(self, index):
+        if index.isValid():
+            _, key, _, style = self.rows.columns[index.column()]
+            if style == "link":
+                return self.rows.items[index.row()].get(key)
+        return None
+
+    def _hover(self, index):
+        if self._link(index):
+            self.viewport().setCursor(Qt.CursorShape.PointingHandCursor)
+        else:
+            self.viewport().unsetCursor()
+
+    def _open(self, index):
+        path = self._link(index)
+        if path:
+            self.open_evidence(path)
+
+    def keyPressEvent(self, event):
+        if self.open_evidence and event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            self._open(self.currentIndex())
+        else:
+            super().keyPressEvent(event)
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if not self.rows.items:
+            with QPainter(self.viewport()) as painter:
+                painter.setPen(QColor("#687992"))
+                painter.drawText(self.viewport().rect(), Qt.AlignmentFlag.AlignCenter, self.empty)
+
+    def current_record(self):
+        index = self.currentIndex()
+        return self.rows.items[index.row()] if index.isValid() else None
+
+    def display(self, rows):
+        selected = self.current_record()
+        self.rows.replace(rows)
+        if rows:
+            row = next((i for i, item in enumerate(rows) if selected and item["id"] == selected["id"]), 0)
+            self.selectRow(row)
+
+
+def card(layout):
+    frame = QFrame(objectName="card")
+    layout.addWidget(frame, 1)
+    body = QVBoxLayout(frame)
+    body.setContentsMargins(18, 15, 18, 15)
+    body.setSpacing(14)
+    return body
+
+
+def label_text(value, style="subtitle"):
+    label = QLabel(objectName=style)
+    label.setTextFormat(Qt.TextFormat.PlainText)
+    label.setText(value)
+    return label
+
+
+def filters(*options):
+    box = QComboBox()
+    box.addItems(options)
+    return box
+
+
+class DateFilter(QDateEdit):
+    def __init__(self, title):
+        super().__init__()
+        self.setCalendarPopup(True)
+        self.setDisplayFormat("dd MMM yyyy")
+        self.setSpecialValueText(title)
+        self.setAccessibleName(title)
+        self.reset()
+
+    def reset(self):
+        self.setDate(self.minimumDate())
+        today = QDate.currentDate()
+        self.calendarWidget().setCurrentPage(today.year(), today.month())
+
+    def value(self):
+        return "" if self.date() == self.minimumDate() else self.date().toString(Qt.DateFormat.ISODate)
+
+
+class SessionDetails(QDialog):
+    def __init__(self, session, open_evidence, parent):
+        super().__init__(parent)
+        self.setWindowTitle("Session details")
+        self.resize(1000, 590)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(22, 20, 22, 20)
+        layout.setSpacing(12)
+        s = session
+        layout.addWidget(label_text(s["id"], "title"))
+        metadata = label_text(f"{s['branch']}   /   {s['device_id']}      •      "
+                              f"{timestamp(s['start'])}   –   {timestamp(s['end'])}")
+        metadata.setWordWrap(True)
+        layout.addWidget(metadata)
+        as_of = datetime.fromisoformat(s["end"] or s.get("observed_at", s["start"]))
+        vault_time = occupied(s, as_of) if s.get("occupied_since") else s["occupied"]
+        layout.addWidget(label_text(f"{s['status']}      •      {s['compliance']}      •      "
+                                    f"{s['entries']} entered       {s['exits']} exited       "
+                                    f"{duration(vault_time)} occupied      "
+                                    f"{duration(seconds(s['start'], as_of))} total", "summary"))
+        tabs = QTabWidget()
+        layout.addWidget(tabs, 1)
+        for title, key, columns in (
+            ("Activity", "events", [
+                ("Time", "time", 176, "time"), ("Activity", "name", 0, ""),
+                ("Person", "person", 72, ""), ("Status", "status", 152, "status"),
+                ("Notes", "remarks", 0, ""), ("Evidence", "evidence", 105, "link"),
+            ]),
+            ("Captures", "persons", [
+                ("Reference", "id", 105, ""), ("Arrival", "arrived", 176, "time"),
+                ("Person", "person_path", 0, "link"), ("ID card", "card_path", 0, "link"),
+                ("Face", "face_path", 0, "link"), ("Status", "status", 152, "status"),
+            ]),
+            ("Crossings", "crossings", [
+                ("Time", "time", 176, "time"), ("Direction", "direction", 0, ""),
+                ("Vault track", "track", 0, ""), ("Inside", "occupancy", 0, ""),
+                ("Stay", "stay", 0, "stay"), ("Evidence", "evidence", 0, "link"),
+            ]),
+            ("Alerts", "alerts", [
+                ("Time", "time", 176, "time"), ("Alert", "name", 0, ""),
+                ("Status", "status", 152, "status"), ("Notes", "remarks", 0, ""),
+            ]),
+        ):
+            table = RecordsTable(columns, "No records in this section.", open_evidence)
+            table.display(s[key])
+            tabs.addTab(table, f"{title}  ({len(s[key])})")
+        footer = QHBoxLayout()
+        footer.addWidget(label_text("Entrance references and vault tracks are independent."))
+        footer.addStretch()
+        close = QPushButton("Close")
+        close.clicked.connect(self.accept)
+        footer.addWidget(close)
+        layout.addLayout(footer)
+
+
+class HistoryPage(QWidget):
+    def __init__(self, db, open_evidence, export_pdf, export_csv):
+        super().__init__()
+        self.db = db
+        self.open_evidence = open_evidence
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(16)
+        header = QHBoxLayout()
+        header.addWidget(label_text("Session history", "title"))
+        header.addStretch()
+        self.csv = QPushButton("Export CSV")
+        self.pdf = QPushButton("Export PDF")
+        self.details = QPushButton("View details", objectName="primary")
+        for button in (self.csv, self.pdf, self.details):
+            header.addWidget(button)
+        layout.addLayout(header)
+        body = card(layout)
+        bar = QHBoxLayout()
+        self.search = QLineEdit(placeholderText="Search session ID")
+        self.search.setClearButtonEnabled(True)
+        self.start = DateFilter("Start date")
+        self.end = DateFilter("End date")
+        self.compliance = filters("All results", "COMPLIANT", "NON-COMPLIANT", "REVIEW REQUIRED",
+                                  "NOT APPLICABLE", "IN PROGRESS")
+        self.status = filters("All statuses", "ACTIVE", "COMPLETED", "NO ENTRY", "INTERRUPTED")
+        self.alerts = filters("All alerts", "With alerts", "Without alerts")
+        reset = QPushButton("Reset")
+        bar.addWidget(self.search, 1)
+        bar.addWidget(label_text("From"))
+        bar.addWidget(self.start)
+        bar.addWidget(label_text("Through"))
+        bar.addWidget(self.end)
+        body.addLayout(bar)
+        selection = QHBoxLayout()
+        for widget in (self.compliance, self.status, self.alerts):
+            selection.addWidget(widget)
+        selection.addStretch()
+        selection.addWidget(reset)
+        body.addLayout(selection)
+        self.table = RecordsTable([
+            ("Session ID", "id", 0, ""), ("Started", "start", 178, "time"),
+            ("Status", "status", 118, "status"), ("SOP result", "compliance", 152, "status"),
+            ("Persons", "count", 74, ""), ("Cards", "cards", 66, ""), ("Faces", "faces", 66, ""),
+            ("Entries", "entries", 72, ""), ("Exits", "exits", 65, ""), ("Alerts", "alert_count", 66, ""),
+        ], "No sessions match the current filters.")
+        body.addWidget(self.table, 1)
+        footer = QHBoxLayout()
+        self.total = label_text("")
+        footer.addWidget(self.total)
+        footer.addStretch()
+        refresh = QPushButton("Refresh")
+        footer.addWidget(refresh)
+        body.addLayout(footer)
+        self.delay = QTimer(self, singleShot=True, interval=200)
+        self.delay.timeout.connect(self.refresh)
+        for signal in (self.search.textChanged, self.start.dateChanged, self.end.dateChanged,
+                       self.compliance.currentIndexChanged, self.status.currentIndexChanged, self.alerts.currentIndexChanged):
+            signal.connect(self._defer)
+        self.search.returnPressed.connect(self.refresh)
+        self.table.doubleClicked.connect(self.show_details)
+        self.details.clicked.connect(self.show_details)
+        self.csv.clicked.connect(lambda: export_csv(self.table.rows.items))
+        self.pdf.clicked.connect(lambda: export_pdf(self.table.current_record()["id"]))
+        reset.clicked.connect(self.reset)
+        refresh.clicked.connect(self.refresh)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.refresh()
+
+    def _defer(self):
+        # Prevent exporting stale rows while waiting for the current search to finish.
+        for button in (self.csv, self.pdf, self.details):
+            button.setEnabled(False)
+        self.delay.start()
+
+    def reset(self):
+        self.search.clear()
+        self.start.reset()
+        self.end.reset()
+        for box in (self.compliance, self.status, self.alerts):
+            box.setCurrentIndex(0)
+        self.refresh()
+
+    def refresh(self):
+        self.delay.stop()
+        values = [b.currentText() if b.currentIndex() else "" for b in (self.compliance, self.status, self.alerts)]
+        start, end = self.start.value(), self.end.value()
+        if end and start > end:
+            rows = []
+            self.total.setText("The end date must be on or after the start date.")
+        else:
+            rows = self.db.history(self.search.text().strip(), start, end, *values)
+            self.total.setText(f"{len(rows):,} session" + ("" if len(rows) == 1 else "s"))
+        self.table.display(rows)
+        for button in (self.csv, self.pdf, self.details):
+            button.setEnabled(bool(rows))
+
+    def show_details(self):
+        record = self.table.current_record()
+        if not record:
+            return
+        session = self.db.get(record["id"])
+        if session is None:
+            self.refresh()
+            QMessageBox.information(self, "Session details", "This session is no longer available.")
+            return
+        dialog = SessionDetails(session, self.open_evidence, self)
+        dialog.exec()
+        dialog.deleteLater()

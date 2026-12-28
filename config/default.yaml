@@ -1,0 +1,23 @@
+branch: Main Branch
+device_id: VLT-01
+confirmation_seconds: 1.0
+empty_seconds: 5.0
+inactivity_seconds: 60.0
+remaining_seconds: 30.0
+track_loss_seconds: 2.0
+retention_days: 90
+developer_mode: false
+video_mode: false
+overlay: true
+inference_fps: 8
+stable_seconds: 0.4
+blur_threshold: 35.0
+capture_frames: 3
+track_high_thresh: 0.5
+track_low_thresh: 0.1
+new_track_thresh: 0.6
+match_thresh: 0.8
+track_buffer: 30
+crossing_frames: 2
+hysteresis: 0.02
+min_movement: 0.06

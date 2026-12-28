@@ -1,0 +1,22 @@
+entrance:
+  type: usb
+  index: 0
+  url: ''
+  file: ''
+  resolution: [1920, 1080]
+  fps: 30
+  rotation: 0
+  flip: false
+  reconnect_seconds: 3.0
+  offset_seconds: 0.0
+vault:
+  type: usb
+  index: 1
+  url: ''
+  file: ''
+  resolution: [1920, 1080]
+  fps: 30
+  rotation: 0
+  flip: false
+  reconnect_seconds: 3.0
+  offset_seconds: 0.0
