@@ -53,6 +53,12 @@ class SessionService(QObject):
     def _initialize(self):
         self.person_monitor = PersonMonitor(self.cfg, self.journal.db, self.evidence)
         self.person_monitor.action_event = self.action_event.emit
+        if self.cfg.get('_phase2'):
+            from services.operational_settings import load
+            from services.recording import RecordingWorker
+            self.recording = RecordingWorker(self.journal.db,load(self.journal.db)['recording'],self.cfg['cameras'])
+            self.changed.emit(self.person_monitor.snapshot(datetime.now().astimezone()))
+            return 0
         self.manager = SessionManager(self.cfg, self.journal, self.evidence.save, self.finished.emit)
         if self.manager.s and self.replay:
             self.manager.interrupt_replay()
@@ -68,7 +74,7 @@ class SessionService(QObject):
         return self.worker.submit(self._cycle, batch).result()
 
     def _cycle(self, batch):
-        if monotonic() >= self.next_cleanup:
+        if not self.cfg.get('_phase2') and monotonic() >= self.next_cleanup:
             self.next_cleanup = monotonic() + 86400
             try:
                 self.evidence.retain(self.cfg["system"]["retention_days"])
@@ -79,6 +85,31 @@ class SessionService(QObject):
         with self.lock:
             gaps, self.interruptions = self.interruptions, {}
         now = datetime.now().astimezone()
+        if self.cfg.get('_phase2'):
+            for name, (status, when) in gaps.items():
+                self.person_monitor.health(name, status, when)
+            valid = {k:v for k,v in batch.items() if k not in gaps or v.time>gaps[k][1]}
+            self.person_monitor.observe(valid)
+            if not valid:
+                self.person_monitor.tick(now)
+            state = self.person_monitor.snapshot(max((v.time for v in valid.values()), default=now))
+            session=state.get('session') or {}
+            active=state['live_inside']>0 or any(p['approaching'] and not p['lost'] for p in self.person_monitor.tracks.values())
+            active=active or now<getattr(self.person_monitor,'record_until',now)
+            for camera,obs in valid.items():
+                self.recording.submit(camera,obs.time,obs.frame,active,session.get('id') if not session.get('end') else None)
+            from queue import Empty
+            try:
+                while True:
+                    message=self.recording.errors.get_nowait()
+                    self.failed.emit(message)
+                    with self.journal.db.connect() as conn:
+                        self.person_monitor._event(conn,None,'','',now,'recording_failure',dict(message=message))
+                    for zone in self.person_monitor.zones:
+                        self.person_monitor.system_condition(zone,'',dict(recording_failure=True),now)
+            except Empty:pass
+            self.changed.emit(state)
+            return state
         ended = False
         valid_batch = dict(batch)
         for name, (status, when) in gaps.items():
@@ -115,6 +146,15 @@ class SessionService(QObject):
         return state
 
     def stop(self):
+        if self.cfg.get('_phase2') and hasattr(self, 'person_monitor'):
+            def interrupt():
+                self.person_monitor.flush_evidence(wait=True)
+                if hasattr(self,'recording'):self.recording.close()
+                with self.journal.db.connect() as conn:
+                    conn.execute("UPDATE combined_sessions SET status='INTERRUPTED' WHERE end IS NULL")
+                    self.person_monitor._event(conn,None,'','',datetime.now().astimezone(),'monitoring_stopped',dict(reason='Physical occupancy and open visits preserved'))
+                    conn.execute('UPDATE occupancy_baselines SET known=0')
+            self.worker.submit(interrupt).result()
         if self.replay and self.manager and self.manager.s:
             self.worker.submit(self.manager.interrupt_replay).result()
         self.worker.shutdown()

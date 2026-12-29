@@ -75,12 +75,14 @@ def main():
                 cfg['roi']['branch'] = deepcopy(default_config()['roi']['vault'])
                 save_config(ROOT, cfg)
             db.save_settings(cfg)
+            from services.phase2 import activate_phase2
+            activate_phase2(cfg, db)
             window = MainWindow(ROOT, cfg, db)
             runtime = Runtime(ROOT, cfg, db, window)
             window.restart_requested.connect(lambda: app.exit(42))
             window.showMaximized()
-            logging.info("Monitoring started")
-            runtime.start()
+            window.start_button.clicked.connect(runtime.start)
+            window.stop_button.clicked.connect(runtime.stop)
             try:
                 result = app.exec()
             finally:

@@ -14,6 +14,9 @@ class Viewport(QWidget):
         self.camera = icon("camera", "#97aec9", 36).pixmap(36)
         self.people = icon("users", "#e6efff", 16).pixmap(16)
 
+    def mouseDoubleClickEvent(self,event):
+        self.source.fullscreen()
+
     def paintEvent(self, event):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
@@ -66,8 +69,8 @@ class Viewport(QWidget):
     def _boxes(self, painter, rect):
         painter.save()
         painter.setClipRect(rect, Qt.IntersectClip)
-        sx = rect.width() / self.source.image.width()
-        sy = rect.height() / self.source.image.height()
+        sx = rect.width() / self.source.frame_size[0]
+        sy = rect.height() / self.source.frame_size[1]
         for region in self.source.regions:
             points = QPolygonF([QPointF(rect.x()+x*rect.width(),rect.y()+y*rect.height()) for x,y in region['points']])
             painter.setPen(QPen(QColor('#ffd165'), 2))
@@ -112,6 +115,8 @@ class LiveCamera(QFrame):
         self.title = title
         self._frame = None
         self.image = QImage()
+        self.frame_size=(1,1)
+        self.preview_size=(1280,720)
         self.boxes = []
         self.regions = []
         self.visible = 0
@@ -141,6 +146,11 @@ class LiveCamera(QFrame):
         self.viewport = Viewport(self)
         layout.addLayout(header)
         layout.addWidget(self.viewport, 1)
+        self.info=QLabel()
+        self.info.setTextFormat(Qt.PlainText)
+        self.info.setWordWrap(True)
+        self.info.setStyleSheet('color:#c8d8eb;padding:5px;font-size:11px;')
+        self.info.hide();layout.addWidget(self.info)
         self.set_status("Connecting", "")
 
     def set_status(self, status, details):
@@ -153,7 +163,8 @@ class LiveCamera(QFrame):
             self.boxes = []
             self.visible = 0
             self.empty_text = {
-                "Offline": "Camera disconnected", "Disabled": "Camera disabled",
+                "Offline": "Camera disconnected", "Disconnected": "Camera disconnected",
+                "Disabled": "Camera disabled",
                 "Connecting": "Connecting to camera", "Ended": "End of recording"
             }.get(status, status)
             fg, bg = ("#b4433d", "#fff0ed") if status == "Offline" else ("#52657a", "#edf2f8")
@@ -167,8 +178,12 @@ class LiveCamera(QFrame):
         if not frame.flags.c_contiguous:
             frame = frame.copy()
         h, w = frame.shape[:2]
+        self.frame_size=(w,h)
         self.image = QImage(frame.data, w, h, frame.strides[0], QImage.Format_BGR888)
         self._frame = frame
+        if w>self.preview_size[0] or h>self.preview_size[1]:
+            self.image=self.image.scaled(*self.preview_size,Qt.KeepAspectRatio,Qt.FastTransformation)
+            self._frame=None
         self.boxes = boxes or []
         self.repaint_views()
 

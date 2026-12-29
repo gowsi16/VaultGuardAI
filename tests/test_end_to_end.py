@@ -72,7 +72,7 @@ def test_synchronized_arrival_evidence_and_automatic_report(qt, tmp_path, monkey
         assert window.model_states["person"] == "Loaded"
         assert window.model_states["id_card"] == "Missing"
         assert "MODEL MISSING" in window.health.text()
-        assert runtime.cameras.sequences == {"entrance": 16, "vault": 16}
+        assert runtime.cameras.sequences == {name:16 for name in cfg['cameras']}
         assert not any(runtime.cameras.dropped.values())
     finally:
         runtime.stop()

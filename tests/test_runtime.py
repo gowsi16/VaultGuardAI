@@ -27,10 +27,10 @@ def test_dual_preview_no_weights(tmp_path, qt):
     runtime.start()
     try:
         deadline = time.monotonic() + 5
-        while len(runtime.shown) != 2 and time.monotonic() < deadline:
+        while len(runtime.shown) != len(cfg['cameras']) and time.monotonic() < deadline:
             qt.processEvents()
             time.sleep(0.01)
-        assert set(runtime.shown) == {"entrance", "vault"}
+        assert set(runtime.shown) == set(cfg['cameras'])
         assert all(not camera.image.isNull() for camera in window.live.cameras.values())
         assert db.get() is None
     finally:

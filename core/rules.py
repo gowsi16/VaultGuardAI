@@ -8,6 +8,11 @@ OPERATORS = {'Equal to': operator.eq, 'Not equal to': operator.ne,
 FIELDS = ('person_count', 'occupancy', 'dwell', 'rfid_valid', 'card_visible', 'face_visible',
           'credential_shortage', 'approaching', 'scanning', 'restricted', 'tracking_lost',
           'camera_offline', 'reader_offline', 'unverified', 'unauthorized_movement')
+FIELDS += ('card_available', 'face_available', 'extra_credentials', 'association_uncertain',
+           'presence_lost', 'occupancy_mismatch', 'model_unavailable', 'monitoring_gap')
+FIELDS += ('rfid_outside_region','multiple_cards','credential_reuse','incomplete_evidence',
+           'repeated_entries','outside_hours','after_closing','missing_exit','camera_frozen',
+           'low_storage','recording_failure','inference_failure','startup_occupied','coverage_uncertain')
 TRIGGERS = ('tick', 'person_detected', 'person_approaching', 'person_entered', 'person_exited',
             'person_count_changed', 'rfid_detected', 'rfid_missing', 'rfid_invalid',
             'id_card_visible', 'id_card_missing', 'face_visible', 'face_missing',
@@ -112,6 +117,72 @@ class RuleEngine:
                             self.store.json(context)))
             fired.append(rule)
         return fired
+
+    def test(self, rule, context, at):
+        """Pure preview: does not write evaluations, latches, alerts or evidence."""
+        validate_rule(rule)
+        checks = [matches(c, context) for c in rule['conditions']]
+        return scheduled(rule, at) and (all(checks) if rule['logic'] == 'AND' else any(checks))
+
+
+def phase2_rules(zone):
+    names = ['Person Approaching', 'Face Not Visible', 'ID Card Not Visible', 'RFID Missing',
+        'RFID Present but Card Hidden', 'Card Visible but RFID Missing', 'Extra RFID Credentials',
+        'RFID Outside Relevant Region', 'Multiple Cards Associated with One Person',
+        'Uncertain RFID Association', 'RFID Reuse', 'Entry Without Complete Evidence',
+        'Exit RFID Evidence Missing', 'RFID Presence Lost Inside', 'RFID and Person Count Mismatch',
+        'Single Person Inside', 'Maximum Occupancy Exceeded', 'Excessive Dwell Time',
+        'Repeated Vault Entry', 'Outside Operating Hours', 'Person Remaining After Closing',
+        'Missing Exit', 'Camera Disconnected', 'Camera Frozen', 'Camera Covered or Obstructed',
+        'RFID Reader Disconnected', 'Low Storage', 'Recording Failure', 'AI Inference Failure',
+        'Occupied During Startup', 'Occupancy Mismatch', 'Unexpected Shutdown or Monitoring Gap',
+        'RFID Reader Coverage Uncertain', 'Required Detection Model Unavailable']
+    def c(field, op='Equal to', value=True):
+        return dict(field=field, operator=op, value=value)
+    supported = {
+        1: ('person_approaching', [c('approaching')]),
+        2: ('tick', [c('scanning'), c('face_available'), c('face_visible', value=False)]),
+        3: ('tick', [c('scanning'), c('card_available'), c('card_visible', value=False)]),
+        4: ('person_entered', [c('rfid_valid', value=False)]),
+        5: ('tick', [c('scanning'), c('card_available'), c('rfid_valid'), c('card_visible', value=False)]),
+        6: ('tick', [c('scanning'), c('card_visible'), c('rfid_valid', value=False)]),
+        7: ('tick', [c('extra_credentials', 'Greater than', 0)]),
+        8: ('rfid_detected',[c('rfid_outside_region')]),
+        9: ('rfid_detected',[c('multiple_cards')]),
+        10: ('tick', [c('association_uncertain')]),
+        11: ('rfid_detected',[c('credential_reuse')]),
+        12: ('person_entered',[c('incomplete_evidence')]),
+        13: ('person_exited', [c('rfid_valid', value=False)]),
+        14: ('tick', [c('presence_lost')]),
+        15: ('person_entered', [c('credential_shortage', 'Greater than', 0)]),
+        16: ('tick', [c('occupancy', 'Less than', 2), c('occupancy', 'Greater than', 0)]),
+        17: ('tick', [c('occupancy', 'Greater than', 4)]),
+        18: ('tick', [c('dwell', 'Greater than', 600)]),
+        19: ('person_entered',[c('repeated_entries','Greater than',1)]),
+        20: ('person_entered',[c('outside_hours')]),
+        21: ('tick',[c('after_closing'),c('occupancy','Greater than',0)]),
+        22: ('tick',[c('missing_exit')]),
+        23: ('camera_disconnected', [c('camera_offline')]),
+        24: ('camera_disconnected',[c('camera_frozen')]),
+        26: ('reader_disconnected', [c('reader_offline')]),
+        27: ('tick',[c('low_storage')]),
+        28: ('tick',[c('recording_failure')]),
+        29: ('tick',[c('inference_failure')]),
+        30: ('tick',[c('startup_occupied')]),
+        31: ('tick', [c('occupancy_mismatch')]),
+        32: ('tick', [c('monitoring_gap')]),
+        33: ('rfid_detected',[c('coverage_uncertain')]),
+        34: ('tick', [c('model_unavailable')]),
+    }
+    for n, name in enumerate(names, 1):
+        trigger, conditions = supported.get(n, ('tick', [c('unverified')]))
+        yield dict(id=f"phase2-{zone['id']}-R{n:02}", name=name, description=name,
+            why='Preserve an auditable record of the configured monitoring condition.',
+            zone_id=zone['id'], camera_id='', trigger=trigger, logic='AND', conditions=conditions,
+            duration=3 if n==31 else 0, grace=0, cooldown=0 if n==16 else 30,
+            severity='Warning', actions=['notification', 'snapshot', 'violation'], evidence=True,
+            schedule={}, enabled=n in supported and n!=13 and (n not in (4,12,15,16,17,18,19,20,21,22) or zone.get('zone_type')=='vault_entrance'),
+            availability='Available' if n in supported else 'Unavailable: required observation not implemented')
 
 
 def default_rules(zone):

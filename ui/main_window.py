@@ -7,10 +7,10 @@ from PySide6.QtCore import Qt, QSize, QTimer, Signal
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (
     QDialog, QFileDialog, QFrame, QHBoxLayout, QLabel,
-    QMainWindow, QMessageBox, QPushButton, QScrollArea, QStackedWidget, QVBoxLayout, QWidget,
+    QMainWindow, QMessageBox, QPushButton, QScrollArea, QStackedWidget, QTabWidget, QVBoxLayout, QWidget,
 )
 
-from config import save_config
+from config import save_config, validate_config
 from ui.alerts_page import AlertsPage
 from ui.camera_settings import CameraSettings
 from ui.dashboard import Dashboard
@@ -21,12 +21,9 @@ from ui.system_settings import SystemSettings
 from ui.enterprise import EnterprisePages
 
 
-NAV = (("live", "Live Monitoring"), ("history", "Session History"), ("alert", "Alerts"),
-       ("camera", "Camera Configuration"), ("model", "AI Model Settings"),
-       ("settings", "System Settings"), ("about", "About"),
-       ('users', 'Person Tracking'), ('card', 'Employee Management'), ('card', 'RFID Management'),
-       ('camera', 'Zone Configuration'), ('settings', 'Rules & SOP'), ('alert', 'Individual Violations'),
-       ('history', 'Audit & Reports'), ('live', 'Dashboard'), ('settings', 'System Health'))
+NAV = (("live", "Live Monitoring"), ("alert", "Events"), ("history", "Sessions"),
+       ("camera", "Evidence"), ("card", "RFID Monitor"), ("alert", "Alerts"),
+       ("history", "Reports"), ("settings", "System Health"), ("settings", "Configuration"))
 
 
 def label(text, style):
@@ -100,13 +97,32 @@ class MainWindow(QMainWindow):
         self.live = Dashboard(cfg, self.open_evidence, db.directory, db.audit)
         self.history = HistoryPage(db, self.open_evidence, self.export_pdf, self.export_csv)
         self.alerts = AlertsPage(db)
-        self.camera_page = CameraSettings(cfg, self.save)
+        self.enterprise = EnterprisePages(self)
+        self.camera_page = CameraSettings(cfg, self.save, store=self.enterprise.store)
         self.models = ModelSettings(cfg, self.save)
         self.system = SystemSettings(cfg, self.save)
-        for page in (self.live, self.history, self.alerts, self.camera_page, self.models, self.system, about()):
-            self.stack.addWidget(page)
-        self.enterprise = EnterprisePages(self)
-        for page in self.enterprise.pages:
+        from ui.enterprise import AuditPage
+        self.events_page = AuditPage(self.enterprise.store, 'tracking_events', self.open_evidence)
+        self.evidence_page = AuditPage(self.enterprise.store, 'evidence_records', self.open_evidence)
+        self.configuration = QTabWidget()
+        for page, title in [(self.system,'General Settings'), (self.camera_page,'Camera Configuration'),
+                            (self.enterprise.zones,'Zone Configuration'), (self.enterprise.regions,'ROI Configuration'),
+                            (self.enterprise.rfid.config,'RFID Configuration'), (self.enterprise.rules,'SOP Rules'),
+                            (self.models,'Model Configuration')]:
+            self.configuration.addTab(page,title)
+        from ui.operational_settings import OperationalSettings
+        for section,title in [('recording','Recording Configuration'),('storage','Storage Configuration'),('reports','Report Configuration')]:
+            self.configuration.addTab(OperationalSettings(db,section),title)
+        self.sessions_page = QTabWidget()
+        self.sessions_page.addTab(self.history, 'Legacy sessions')
+        self.sessions_page.addTab(self.enterprise.visits, 'Individual visits')
+        self.combined = AuditPage(self.enterprise.store, 'combined_sessions', self.open_evidence)
+        self.sessions_page.insertTab(0, self.combined, 'Combined sessions')
+        self.sessions_page.setCurrentIndex(0)
+        from ui.reports_page import ReportsPage
+        self.reports_page=ReportsPage()
+        for page in (self.live,self.events_page,self.sessions_page,self.evidence_page,self.enterprise.rfid,
+                     self.enterprise.alerts,self.reports_page,self.enterprise.health,self.configuration):
             self.stack.addWidget(page)
         self.enterprise.employees.history_requested.connect(self.employee_history)
         self.navigate(0)
@@ -153,7 +169,7 @@ class MainWindow(QMainWindow):
             btn.clicked.connect(lambda checked, index=i: self.navigate(index))
             side.addWidget(btn)
             self.buttons.append(btn)
-        side.addWidget(label("   PHASE 1     /     V1.0", "color:#91a9ca;font-size:11px;padding-top:8px;"))
+        side.addWidget(label("   PHASE 2     /     V2.0", "color:#91a9ca;font-size:11px;padding-top:8px;"))
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFixedWidth(240)
@@ -170,7 +186,7 @@ class MainWindow(QMainWindow):
         title.setSpacing(1)
         title.addWidget(label("Vault Monitoring System", "font-size:20px;font-weight:700;"))
         info = self.cfg["system"]
-        site = label("", "color:#61758f;font-size:12px;")
+        site = label("", "color:#b0c2da;font-size:12px;")
         site.setFixedWidth(250)
         site_text = info["branch"] + "   /   " + info["device_id"]
         site.setText(site.fontMetrics().elidedText(site_text, Qt.ElideRight, 245))
@@ -178,6 +194,9 @@ class MainWindow(QMainWindow):
         title.addWidget(site)
         row.addLayout(title)
         row.addStretch()
+        self.start_button=QPushButton('Start Monitoring')
+        self.stop_button=QPushButton('Stop Monitoring');self.stop_button.setEnabled(False)
+        row.addWidget(self.start_button);row.addWidget(self.stop_button)
         if self.db.directory.name == "video-tests":
             row.addWidget(label("VIDEO TEST", "font-size:11px;color:#995600;font-weight:700;"))
         self.health = QLabel()
@@ -186,7 +205,7 @@ class MainWindow(QMainWindow):
         for name in self.cfg["cameras"]:
             self.indicators[name] = QLabel()
             row.addWidget(self.indicators[name])
-        self.clock = label("", "font-size:12px;font-weight:600;color:#334966;")
+        self.clock = label("", "font-size:12px;font-weight:600;color:#b0c2da;")
         self.clock.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         row.addWidget(self.clock)
         return frame
@@ -204,17 +223,27 @@ class MainWindow(QMainWindow):
         for i, btn in enumerate(self.buttons):
             btn.setChecked(index == i)
             btn.setIcon(icon(NAV[i][0], "#ffffff" if index == i else "#c4d1e5"))
-        if index == 2:
-            self.buttons[2].setText("  Alerts")
 
     def save(self, new_cfg):
         try:
+            validate_config(new_cfg)
+            zone_assignments = {
+                name: cam['zone_id']
+                for name, cam in new_cfg.get('cameras', {}).items()
+                if 'zone_id' in cam
+            }
+            if zone_assignments:
+                enabled_map = {name: cam.get('type') != 'disabled' for name, cam in new_cfg['cameras'].items()}
+                self.enterprise.store.assign_camera_zones(zone_assignments, enabled_map)
             save_config(self.root, deepcopy(new_cfg))
+            self.db.save_settings(new_cfg)
             self.db.audit("SETTINGS_SAVED")
         except (ValueError, OSError) as exc:
             QMessageBox.warning(self, "Cannot save settings", str(exc))
             return
         self.cfg.update(deepcopy(new_cfg))
+        for page in self.enterprise.config_pages:
+            page.refresh()
         if QMessageBox.question(self, "Settings saved",
                                 "Apply settings by restarting monitoring now? An interruption during "
                                 "a session will be recorded for review.") == QMessageBox.Yes:
@@ -260,13 +289,16 @@ class MainWindow(QMainWindow):
 
     def set_camera(self, name, status, details):
         self.camera_states[name] = status
-        self.live.set_camera(name, status, details)
-        self.camera_page.set_camera(name, status, details)
-        indicator = self.indicators[name]
-        indicator.setText(name + '  ' + status)
-        color = "#05845f" if status == "Live" else "#9a5808"
-        indicator.setStyleSheet(f"color:{color};font-size:11px;font-weight:600;")
-        indicator.setToolTip(details)
+        if name in self.live.cameras:
+            self.live.set_camera(name, status, details)
+        if name in self.camera_page.cameras:
+            self.camera_page.set_camera(name, status, details)
+        if name in self.indicators:
+            indicator = self.indicators[name]
+            indicator.setText(name + '  ' + status)
+            color = "#05845f" if status == "Live" else "#9a5808"
+            indicator.setStyleSheet(f"color:{color};font-size:11px;font-weight:600;")
+            indicator.setToolTip(details)
         self.update_health()
 
     def set_model(self, name, status):
@@ -298,8 +330,11 @@ class MainWindow(QMainWindow):
         self.update_health()
         self.statusBar().showMessage(message)
 
+    def clear_frame(self, name):
+        self.camera_page.set_frame(name, None)
+
     def set_frame(self, name, frame, overlays):
-        if self.stack.currentIndex() == 3:
+        if self.camera_page.isVisible():
             self.camera_page.set_frame(name, frame)
-        else:
+        elif name in self.live.cameras:
             self.live.set_frame(name, frame, overlays)

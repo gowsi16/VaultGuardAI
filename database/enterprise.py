@@ -29,6 +29,16 @@ class EnterpriseStore:
         if not v.get('id') or len(v['id']) > 100 or any(c not in 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-' for c in v['id']):
             raise ValueError('ID must contain 1–100 letters, digits, underscores or hyphens.')
         with self.db.connect() as db:
+            old_config = db.execute(f'SELECT config FROM {table} WHERE id=?', (v['id'],)).fetchone()
+            if old_config:
+                db.execute('INSERT INTO configuration_history VALUES (?,?,?,?)',
+                    (self.uid(), table+'/'+v['id'], datetime.now().astimezone().isoformat(), old_config[0]))
+            if table == 'zones' and not old_config and db.execute('SELECT COUNT(*) FROM zones WHERE enabled=1').fetchone()[0] >= 6:
+                raise ValueError('At most six active zones are supported.')
+            if table == 'configured_cameras':
+                other = db.execute('SELECT id FROM configured_cameras WHERE zone_id=? AND id<>?', (v['zone_id'], v['id'])).fetchone()
+                if other:
+                    raise ValueError('Each zone can have exactly one assigned camera.')
             if table == 'rules':
                 validate_rule(v)
                 old = db.execute('SELECT version FROM rules WHERE id=?', (v['id'],)).fetchone()
@@ -39,9 +49,23 @@ class EnterpriseStore:
                 db.execute('INSERT INTO rule_versions VALUES (?,?,?,?)',
                            (v['id'], v['version'], datetime.now().astimezone().isoformat(), self.json(v)))
             elif table == 'zones':
+                if v.get('zone_type'):
+                    assigned=db.execute('SELECT id FROM configured_cameras WHERE zone_id=?',(v['id'],)).fetchone()
+                    camera=v.get('camera_id') or (assigned[0] if assigned else None)
+                    if not camera:raise ValueError('Assign exactly one camera to the zone.')
+                    v['camera_id']=camera
+                    conflict=db.execute('SELECT c.zone_id FROM configured_cameras c JOIN zones z ON z.id=c.zone_id WHERE c.id=? AND c.zone_id<>? AND z.enabled=1',(camera,v['id'])).fetchone()
+                    if conflict and v.get('enabled',True):raise ValueError('The camera already belongs to an active zone.')
                 db.execute('INSERT INTO zones VALUES (?,?,?,?) ON CONFLICT(id) DO UPDATE SET '
                            'name=excluded.name,enabled=excluded.enabled,config=excluded.config',
                            (v['id'], v['name'], bool(v['enabled']), self.json(v)))
+                if v.get('zone_type'):
+                    if assigned and assigned[0]!=camera:
+                        previous=db.execute('SELECT config FROM configured_cameras WHERE id=?',(assigned[0],)).fetchone()
+                        old=json.loads(previous[0]);old.update(zone_id=None,enabled=False)
+                        db.execute('UPDATE configured_cameras SET zone_id=NULL,config=? WHERE id=?',(self.json(old),assigned[0]))
+                    mapping=dict(id=camera,zone_id=v['id'],enabled=bool(v['enabled']),counts_crossings=v['zone_type'] in ('vault_entrance','branch_entrance'))
+                    db.execute('INSERT INTO configured_cameras VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET zone_id=excluded.zone_id,config=excluded.config',(camera,v['id'],self.json(mapping)))
             elif table == 'employees':
                 for key in ('issued', 'expires'):
                     if v.get(key):
@@ -67,7 +91,7 @@ class EnterpriseStore:
                            (v['id'], v['source'], v['destination'], self.json(v)))
             elif table == 'detection_regions':
                 from config import _points
-                _points('line' if v['kind'] in ('entry_line', 'exit_line', 'direction') else 'region', v['points'])
+                _points('line' if v['kind'] in ('entry_line', 'exit_line', 'direction','line') else 'region', v['points'])
                 db.execute('INSERT INTO detection_regions VALUES (?,?,?,?) ON CONFLICT(id) DO UPDATE SET '
                            'camera_id=excluded.camera_id,kind=excluded.kind,config=excluded.config',
                            (v['id'], v['camera_id'], v['kind'], self.json(v)))
@@ -78,6 +102,33 @@ class EnterpriseStore:
                 db.execute('INSERT INTO audit_logs(time,action,reference) VALUES (?,?,?)',
                            (datetime.now().astimezone().isoformat(), 'CONFIG_SAVED', f'{actor}: {table}/{v["id"]}'))
         return v
+
+    def assign_camera_zones(self, assignments, enabled_map=None, actor='local administrator'):
+        seen = {}
+        for camera_id, zone_id in assignments.items():
+            if zone_id:
+                if zone_id in seen:
+                    raise ValueError('Each zone can have exactly one assigned camera.')
+                seen[zone_id] = camera_id
+        with self.db.connect() as db:
+            zones = {row[0]: json.loads(row[1]) for row in db.execute('SELECT id, config FROM zones').fetchall()}
+            for zone_id in seen:
+                if zone_id not in zones:
+                    raise ValueError(f'Unknown zone: {zone_id}')
+            for camera_id, zone_id in assignments.items():
+                enabled = enabled_map.get(camera_id, True) if enabled_map is not None else True
+                zone_cfg = zones.get(zone_id, {})
+                counts = zone_cfg.get('zone_type') in ('vault_entrance', 'branch_entrance') if zone_cfg.get('zone_type') else (zone_id != 'vault')
+                mapping = dict(id=camera_id, zone_id=zone_id or None, enabled=bool(enabled and zone_id), counts_crossings=bool(counts))
+                db.execute('INSERT INTO configured_cameras VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET zone_id=excluded.zone_id,config=excluded.config',
+                           (camera_id, zone_id or None, self.json(mapping)))
+            for zone_id, camera_id in seen.items():
+                zone_cfg = deepcopy(zones[zone_id])
+                if zone_cfg.get('camera_id') != camera_id:
+                    zone_cfg['camera_id'] = camera_id
+                    db.execute('UPDATE zones SET config=? WHERE id=?', (self.json(zone_cfg), zone_id))
+            db.execute('INSERT INTO audit_logs(time,action,reference) VALUES (?,?,?)',
+                       (datetime.now().astimezone().isoformat(), 'CONFIG_SAVED', f'{actor}: configured_cameras'))
 
     def seed(self, cfg):
         if self.configs('zones'):
@@ -97,6 +148,9 @@ class EnterpriseStore:
 
     def credential(self, uid, zone, at):
         with self.db.connect() as db:
+            tag = db.execute('SELECT * FROM tag_registry WHERE uid=?', (uid,)).fetchone()
+            if tag:
+                return ('Registered and authorized' if tag['enabled'] else 'Revoked RFID'), dict(employee_id=None, name='')
             row = db.execute('SELECT c.*,e.name,e.active,e.config FROM rfid_credentials c JOIN employees e '
                              'ON e.id=c.employee_id WHERE uid=?', (uid,)).fetchone()
             allowed = bool(row and db.execute('SELECT 1 FROM employee_zone_permissions WHERE employee_id=? AND zone_id=?', (row['employee_id'], zone)).fetchone())
@@ -116,8 +170,24 @@ class EnterpriseStore:
             status = 'Registered and authorized'
         return status, employee
 
+    def register_tag(self, uid, label='', enabled=True):
+        if not isinstance(uid, str) or not uid.strip() or len(uid)>256:
+            raise ValueError('A tag reference of 1–256 characters is required.')
+        uid = uid.strip()
+        with self.db.connect() as conn:
+            conn.execute('INSERT OR IGNORE INTO rfid_credentials(uid,employee_id,revoked) VALUES (?,NULL,0)', (uid,))
+            conn.execute('INSERT INTO tag_registry VALUES (?,?,?) ON CONFLICT(uid) DO UPDATE SET label=excluded.label,enabled=excluded.enabled', (uid,label,bool(enabled)))
+        self.db.audit('TAG_REGISTERED', uid)
+
+    def rollback_rule(self, rule_id, version):
+        with self.db.connect() as conn:
+            row = conn.execute('SELECT config FROM rule_versions WHERE rule_id=? AND version=?', (rule_id,version)).fetchone()
+        if not row:
+            raise ValueError('Rule version not found.')
+        return self.save('rules', json.loads(row[0]))
+
     def rows(self, table, limit=1000):
-        if table not in {'journeys', 'visits', 'violations', 'rfid_reads', 'tracking_events', 'rule_evaluations', 'audit_logs', 'evidence_records'}:
+        if table not in {'journeys', 'visits', 'violations', 'rfid_reads', 'tracking_events', 'rule_evaluations', 'audit_logs', 'evidence_records', 'combined_sessions', 'rfid_presence'}:
             raise ValueError('Unsupported audit table')
         with self.db.connect() as db:
             return [dict(r) for r in db.execute(f'SELECT * FROM {table} ORDER BY rowid DESC LIMIT ?', (limit,))]

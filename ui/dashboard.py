@@ -1,6 +1,6 @@
 """Live monitoring dashboard. Only the two viewports are touched by frame delivery."""
-from PySide6.QtCore import Qt, Slot
-from PySide6.QtWidgets import QFrame, QGridLayout, QHBoxLayout, QLabel, QSizePolicy, QVBoxLayout, QWidget
+from PySide6.QtCore import Qt, Slot, Signal
+from PySide6.QtWidgets import QFrame, QGridLayout, QHBoxLayout, QLabel, QSizePolicy, QVBoxLayout, QWidget, QPushButton, QInputDialog
 
 from ui.icons import icon
 from ui.widgets.activity import Timeline, clock
@@ -30,9 +30,9 @@ class Metric(QFrame):
         text = QVBoxLayout()
         text.setSpacing(0)
         label = QLabel(title)
-        label.setStyleSheet("color:#50637f; font-size:12px; font-weight:500;")
+        label.setStyleSheet("color:#aec0d5; font-size:12px; font-weight:500;")
         self.value = QLabel("0")
-        self.value.setStyleSheet("font-size:24px; font-weight:700; color:#112a4d;")
+        self.value.setStyleSheet("font-size:24px; font-weight:700; color:#e4edf8;")
         text.addWidget(label)
         text.addWidget(self.value)
         text.setAlignment(Qt.AlignVCenter)
@@ -40,9 +40,11 @@ class Metric(QFrame):
 
 
 class Dashboard(QWidget):
+    correction_requested=Signal(str,int,str)
     def __init__(self, cfg, open_evidence, directory, audit=None):
         super().__init__()
         self.sid = None
+        self.phase2 = cfg.get('_phase2',False)
         self.layout_main = QVBoxLayout(self)
         self.layout_main.setContentsMargins(0, 0, 0, 0)
         self.layout_main.setSpacing(11)
@@ -56,17 +58,25 @@ class Dashboard(QWidget):
             Metric("Currently Inside", "inside", "#bc7007", "#fff2d9"),
             Metric("Persons Exited", "exit", "#148172", "#ddf7f2"),
         ]
+        if self.phase2:
+            self.metrics = [Metric(title, glyph, '#60a5fa', '#18304b') for title,glyph in
+                [('Live Outside','users'),('Live Inside','inside'),('Entry','enter'),('Exit','exit'),('Dwell Time','history')]]
         for metric in self.metrics:
             top.addWidget(metric, 1)
         self.layout_main.addLayout(top, 9)
+        if self.phase2:
+            correct=QPushButton('Initialize / reconcile occupancy')
+            correct.clicked.connect(self.correct)
+            self.layout_main.addWidget(correct)
         views = QGridLayout()
         views.setSpacing(12)
         self.cameras = {}
         for index, (name, source) in enumerate(cfg.get('cameras', {'entrance': {}, 'vault': {}}).items()):
             title = source.get('name', name.replace('_', ' ').title())
             camera = LiveCamera(title, cfg["system"]["overlay"])
+            camera.preview_size=tuple(source.get('preview_resolution',[1280,720]))
             self.cameras[name] = camera
-            views.addWidget(camera, index // 2, index % 2)
+            views.addWidget(camera, index // 3, index % 3)
         self.layout_main.addLayout(views, 48)
         self._banner()
         row = QHBoxLayout()
@@ -82,11 +92,19 @@ class Dashboard(QWidget):
         self.layout_main.addLayout(row, 35)
         self.update_state({})
 
+    def correct(self):
+        zone,ok=QInputDialog.getText(self,'Occupancy reconciliation','Stable zone ID (for example branch or vault):')
+        if not ok:return
+        value,ok=QInputDialog.getInt(self,'Observed count','Current physical count:',0,0,10000)
+        if not ok:return
+        reason,ok=QInputDialog.getText(self,'Audit reason','Observation/evidence and reason:')
+        if ok and reason.strip():self.correction_requested.emit(zone,value,reason)
+
     def _banner(self):
         frame = QFrame()
         frame.setObjectName("instruction")
-        frame.setStyleSheet("QFrame#instruction { background:#e6f0ff; "
-                            "border:1px solid #c7ddfd; border-radius:10px; }")
+        frame.setStyleSheet("QFrame#instruction { background:#1f3550; "
+                            "border:1px solid #365372; border-radius:10px; }")
         layout = QHBoxLayout(frame)
         layout.setContentsMargins(16, 9, 16, 9)
         layout.setSpacing(12)
@@ -96,7 +114,7 @@ class Dashboard(QWidget):
         self.instruction = QLabel()
         self.instruction.setWordWrap(True)
         self.instruction.setTextFormat(Qt.PlainText)
-        self.instruction.setStyleSheet("font-size:17px; color:#153f85; font-weight:650;")
+        self.instruction.setStyleSheet("font-size:17px; color:#c9e0ff; font-weight:650;")
         self.instruction.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         layout.addWidget(self.instruction, 1)
         self.workflow = QLabel()
@@ -117,9 +135,9 @@ class Dashboard(QWidget):
             item = QVBoxLayout()
             item.setSpacing(3)
             label = QLabel(title)
-            label.setStyleSheet("color:#61758d; font-size:12px;")
+            label.setStyleSheet("color:#a8bdd4; font-size:12px;")
             value = QLabel()
-            value.setStyleSheet("font-size:13px; font-weight:650; color:#162e51;")
+            value.setStyleSheet("font-size:13px; font-weight:650; color:#dce8f8;")
             self.values.append(value)
             item.addWidget(label)
             item.addWidget(value)
@@ -142,6 +160,9 @@ class Dashboard(QWidget):
         entered, exited = session.get("entries", 0), session.get("exits", 0)
         counts = (len(people), sum(bool(p["card_path"]) for p in people),
                   sum(bool(p["face_path"]) for p in people), entered, max(0, entered - exited), exited)
+        if self.phase2:
+            counts = ('Unknown' if state.get('live_outside') is None else state['live_outside'],
+                      state.get('live_inside',0),entered,exited,duration(state.get('duration',0)))
         for metric, n in zip(self.metrics, counts):
             metric.value.setText(str(n))
         stays = state.get("stays", {})
@@ -163,4 +184,10 @@ class Dashboard(QWidget):
             label.setText(value)
         if people != self.captures.records:
             self.captures.populate(people)
-        self.timeline.update_session(session)
+        if self.phase2:
+            events=state.get('events',[])
+            # A rolling timeline is independent of whether a vault visit has begun.
+            identity='events-'+events[0]['id'] if events else None
+            self.timeline.update_session(dict(id=identity,events=events,status='OBSERVED'))
+        else:
+            self.timeline.update_session(session)

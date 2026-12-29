@@ -1,3 +1,5 @@
+Phase 2 configuration, installation, operation and validation: [docs/PHASE2.md](docs/PHASE2.md).
+
 # VaultGuardAI
 
 **VaultGuardAI · Phase 1 · V1.0**
@@ -144,7 +146,7 @@ VaultGuardAI/
   storage/    sessions/  reports/  video-tests/  vault.sqlite3  (created as needed)
   logs/       vault.log  (rotating)
   docs/       dashboard.png  VALIDATION.md  SETTINGS.md  prompt.txt
-  releases/   EMBSYS-VAULT-MONITORING-V1.0.zip
+  releases/   VaultGuardAI-V1.0.zip
   tests/      pytest fixtures, component and end-to-end checks
 ```
 

@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 import re
 import tempfile
-from urllib.parse import urlsplit
+from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
 import yaml
 
@@ -55,7 +55,11 @@ def _merge(base, update, dynamic=False):
         if isinstance(base[key], dict):
             if not isinstance(value, dict):
                 raise ValueError(f"Invalid section {key}.")
-            _merge(base[key], value, key in ('cameras', 'roi'))
+            if dynamic:
+                # A camera's regions are a complete record, not a union with old shapes.
+                base[key] = value
+            else:
+                _merge(base[key], value, key in ('cameras', 'roi'))
         else:
             base[key] = value
 
@@ -64,7 +68,9 @@ def default_config():
     directory = Path(__file__).resolve().parent
     cfg = {section: _read(directory / f"{name}.yaml") for section, name in SECTIONS.items()}
     for name, camera in cfg['cameras'].items():
-        camera.update(ai_fps=cfg['system']['inference_fps'], timeout=3.0, auto_reconnect=True, name=name)
+        for key, value in dict(ai_fps=cfg['system']['inference_fps'], timeout=3.0, auto_reconnect=True, name=name,
+                               substream_url='',preview_resolution=[1280,720],inference_resolution=640,recording_fps=5,vertical_flip=False).items():
+            camera.setdefault(key, value)
     return cfg
 
 
@@ -97,9 +103,106 @@ def _atomic_write(path, data):
 
 
 def save_config(root: Path, cfg: dict):
+    cfg = {k: v for k, v in cfg.items() if k != '_phase2'}
     validate_config(cfg)
     _atomic_write(Path(root) / "storage" / "settings.yaml",
                   yaml.safe_dump(cfg, sort_keys=False, allow_unicode=True))
+
+
+def _encode_userinfo(value: str) -> str:
+    decoded = unquote(value)
+    if decoded != value and quote(decoded, safe="") == value:
+        return value
+    return quote(value, safe="")
+
+
+def _split_camera_url(url: str):
+    text = str(url).strip()
+    if not text or "://" not in text:
+        raise ValueError("Expected a valid RTSP or HTTP camera URL.")
+    scheme, rest = text.split("://", 1)
+    scheme = scheme.lower()
+    if scheme not in ("rtsp", "rtsps", "http", "https"):
+        raise ValueError("Expected a valid RTSP or HTTP camera URL.")
+
+    rebuilt = f"{scheme}://{rest}"
+    parsed = None
+    try:
+        candidate = urlsplit(rebuilt)
+        if candidate.hostname:
+            _ = candidate.port
+            parsed = candidate
+    except ValueError:
+        parsed = None
+
+    if parsed is None:
+        slash_idx = rest.find("/")
+        authority = rest if slash_idx == -1 else rest[:slash_idx]
+        suffix = "" if slash_idx == -1 else rest[slash_idx:]
+        if "@" in authority:
+            userinfo, hostport = authority.rsplit("@", 1)
+            if ":" in userinfo:
+                user, pwd = userinfo.split(":", 1)
+                auth = f"{_encode_userinfo(user)}:{_encode_userinfo(pwd)}@"
+            else:
+                auth = f"{_encode_userinfo(userinfo)}@"
+            rebuilt = f"{scheme}://{auth}{hostport}{suffix}"
+            try:
+                parsed = urlsplit(rebuilt)
+                _ = parsed.port
+            except ValueError:
+                raise ValueError("Expected a valid RTSP or HTTP camera URL.") from None
+        else:
+            raise ValueError("Expected a valid RTSP or HTTP camera URL.") from None
+
+    if not parsed.hostname or parsed.port == 0:
+        raise ValueError("Expected a valid RTSP or HTTP camera URL.")
+    if any(any(c.isspace() for c in part) for part in (parsed.hostname, parsed.path, parsed.query, parsed.fragment)):
+        raise ValueError("Expected a valid RTSP or HTTP camera URL.")
+    return parsed
+
+
+def url_needs_protection(url: str) -> bool:
+    parsed = _split_camera_url(url)
+    return parsed.username is not None or parsed.password is not None or bool(parsed.query) or bool(parsed.fragment)
+
+
+def normalize_camera_url(url: str) -> str:
+    parsed = _split_camera_url(url)
+    host = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
+    if parsed.port is not None:
+        host = f"{host}:{parsed.port}"
+    if parsed.username is not None:
+        user = _encode_userinfo(parsed.username)
+        if parsed.password is not None:
+            auth = f"{user}:{_encode_userinfo(parsed.password)}@"
+        else:
+            auth = f"{user}@"
+    elif parsed.password is not None:
+        auth = f":{_encode_userinfo(parsed.password)}@"
+    else:
+        auth = ""
+    normalized = urlunsplit((parsed.scheme, f"{auth}{host}", parsed.path, parsed.query, parsed.fragment))
+    _validate_url(normalized, secret=True)
+    return normalized
+
+
+def parse_camera_url_parts(url: str) -> dict:
+    parsed = _split_camera_url(url)
+    default_ports = {"rtsp": 554, "rtsps": 322, "http": 80, "https": 443}
+    stream = parsed.path or "/"
+    if parsed.query:
+        stream += f"?{parsed.query}"
+    if parsed.fragment:
+        stream += f"#{parsed.fragment}"
+    return {
+        "scheme": parsed.scheme,
+        "host": parsed.hostname,
+        "port": str(parsed.port or default_ports[parsed.scheme]),
+        "username": unquote(parsed.username or ""),
+        "password": unquote(parsed.password or ""),
+        "stream": stream,
+    }
 
 
 def _validate_url(url, *, secret=False):
@@ -116,12 +219,13 @@ def _validate_url(url, *, secret=False):
                          "for credentials or query parameters.")
 
 
-def camera_url(camera):
+def camera_url(camera, *, allow_direct=False):
     """Resolve the complete URL only at stream-open time. Do not persist or log it."""
     url = camera["url"]
     if url.startswith('vault-secret:'):
         from services.credentials import CredentialStore
         url = CredentialStore().load(url.removeprefix('vault-secret:'))
+        url = normalize_camera_url(url)
         _validate_url(url, secret=True)
         return url
     match = _ENVIRONMENT.fullmatch(url)
@@ -129,6 +233,11 @@ def camera_url(camera):
         url = os.environ.get(match[1])
         if not url:
             raise ValueError(f"Camera environment variable {match[1]} is missing.")
+        url = normalize_camera_url(url)
+    elif allow_direct:
+        url = normalize_camera_url(url)
+        _validate_url(url, secret=True)
+        return url
     _validate_url(url, secret=bool(match))
     return url
 
@@ -182,6 +291,7 @@ def validate_config(cfg: dict):
 
 
 def _validate_config(cfg):
+    cfg = {k: v for k, v in cfg.items() if k != '_phase2'}
     reference = default_config()
     if set(cfg) != set(reference):
         raise ValueError('Unexpected or missing configuration sections.')
@@ -189,10 +299,12 @@ def _validate_config(cfg):
     _check_structure(reference['models'], cfg['models'])
     if set(cfg['cameras']) != set(cfg['roi']):
         raise ValueError('Every camera requires its own regions.')
+    if not 1 <= len(cfg['cameras']) <= 6:
+        raise ValueError('Configure between one and six cameras.')
     for name, camera in cfg['cameras'].items():
         if not re.fullmatch(r'[A-Za-z0-9_-]{1,80}', name):
             raise ValueError('Camera IDs require letters, numbers, underscores or hyphens.')
-        extra = {'ai_fps', 'timeout', 'auto_reconnect', 'name'}
+        extra = {'ai_fps', 'timeout', 'auto_reconnect', 'name','substream_url','preview_resolution','inference_resolution','recording_fps','vertical_flip','zone_id'}
         _check_structure({k:v for k,v in reference['cameras']['entrance'].items() if k not in extra}, {k:v for k,v in camera.items() if k not in extra})
         if 'ai_fps' in camera:
             _range('AI FPS', camera['ai_fps'], 1, 60)
@@ -202,6 +314,15 @@ def _validate_config(cfg):
             raise ValueError('Automatic reconnection must be true or false.')
         if 'name' in camera:
             _text('Camera name', camera['name'], 100, required=True)
+        if camera.get('substream_url'):
+            url=camera['substream_url']
+            if not url.startswith('vault-secret:') and not _ENVIRONMENT.fullmatch(url):_validate_url(url)
+        if 'inference_resolution' in camera:_range('Inference resolution',camera['inference_resolution'],320,1920)
+        if 'recording_fps' in camera:_range('Recording FPS',camera['recording_fps'],1,30)
+        if 'vertical_flip' in camera and type(camera['vertical_flip']) is not bool:raise ValueError('Vertical flip must be true or false.')
+        if 'preview_resolution' in camera and camera['preview_resolution'] not in RESOLUTIONS:raise ValueError('Unsupported preview resolution.')
+        if camera.get('zone_id'):
+            _text('Zone ID', camera['zone_id'], 100)
     system = cfg["system"]
     for name in ("entrance", "vault"):
         if name not in cfg["cameras"] or name not in cfg["roi"]:

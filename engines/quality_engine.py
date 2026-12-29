@@ -31,6 +31,7 @@ class QualityEngine:
         self.started = self.last = self.box = self.best = None
         self.rank = -1
         self.frames = 0
+        self.best_at = None
 
     def _quality(self, frame, detection):
         x1, y1, x2, y2, score = detection
@@ -79,9 +80,33 @@ class QualityEngine:
         if rank > self.rank:
             self.rank = rank
             self.best = crop(frame, box)
+            self.best_at = at
         if (self.frames >= self.system["capture_frames"] and
                 (at - self.started).total_seconds() >= self.system["stable_seconds"]):
             image = self.best
+            self.selected_at, self.selected_score = self.best_at, self.rank
             self.reset()
             return image
         return None
+
+
+class SampleCollector:
+    """Three distinct stable samples; best selection never duplicates one source image."""
+    def __init__(self, cfg, kind):
+        self.quality = QualityEngine(cfg,kind)
+        self.samples = []
+
+    def observe(self, at, frame, detection):
+        from hashlib import blake2b
+        if len(self.samples)>=3:
+            return None
+        image = self.quality.observe(at,frame,detection)
+        if image is None:
+            return None
+        digest = blake2b(image.tobytes(),digest_size=16).hexdigest()
+        stamp = self.quality.selected_at
+        if any(s['digest']==digest or s['time']==stamp for s in self.samples):
+            return None
+        sample = dict(image=image,time=stamp,score=self.quality.selected_score,digest=digest)
+        self.samples.append({k:v for k,v in sample.items() if k!='image'})
+        return sample

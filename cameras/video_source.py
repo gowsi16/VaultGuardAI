@@ -9,8 +9,11 @@ os.environ["OPENCV_LOG_LEVEL"] = "SILENT"
 os.environ["OPENCV_FFMPEG_LOGLEVEL"] = "-8"
 os.environ.pop("OPENCV_FFMPEG_DEBUG", None)
 
+from urllib.parse import urlsplit
+
 import cv2
 
+from cameras.rtsp_relay import RtspAuthRelay, probe_rtsp_sha256
 from config import camera_url
 
 if hasattr(cv2, "setLogLevel"):
@@ -29,10 +32,12 @@ def local_video(filename):
 
 
 class VideoSource:
-    def __init__(self, camera):
+    def __init__(self, camera, *, allow_direct_url=False):
         self.camera = camera
         self.kind = camera["type"]
+        self.allow_direct_url = allow_direct_url
         self.cap = cv2.VideoCapture()
+        self._relay = None
         self.fps = 0
         self.index = -1
 
@@ -41,20 +46,35 @@ class VideoSource:
             self._open()
             return self
         except Exception:
-            self.cap.release()
+            self.close()
             raise
 
     def __exit__(self, *_):
+        self.close()
+
+    def close(self):
         self.cap.release()
+        if self._relay is not None:
+            self._relay.close()
+            self._relay = None
 
     def _open(self):
         c, cap = self.camera, self.cap
         if self.kind == "file":
             cap.open(local_video(c["file"]), cv2.CAP_FFMPEG)
         elif self.kind in ("ip", "rtsp"):
-            cap.open(camera_url(c), cv2.CAP_FFMPEG, [
-                cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, int(c.get('timeout', 3) * 1000),
-                cv2.CAP_PROP_READ_TIMEOUT_MSEC, int(c.get('timeout', 3) * 1000),
+            stream=dict(c,url=c.get('substream_url') or c['url'])
+            resolved_url = camera_url(stream, allow_direct=self.allow_direct_url)
+            timeout_s = float(c.get('timeout', 3))
+            parsed = urlsplit(resolved_url)
+            if parsed.scheme == "rtsp" and (parsed.username is not None or parsed.password is not None):
+                if probe_rtsp_sha256(resolved_url, timeout=timeout_s):
+                    self._relay = RtspAuthRelay(resolved_url, timeout=timeout_s)
+                    resolved_url = self._relay.local_url
+            timeout_ms = int(timeout_s * 1000)
+            cap.open(resolved_url, cv2.CAP_FFMPEG, [
+                cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, timeout_ms,
+                cv2.CAP_PROP_READ_TIMEOUT_MSEC, timeout_ms,
             ])
         elif self.kind == "usb":
             backend = cv2.CAP_DSHOW if sys.platform == "win32" else cv2.CAP_V4L2
@@ -103,4 +123,13 @@ class VideoSource:
             frame = cv2.rotate(frame, ROTATION[angle])
         if self.camera["flip"]:
             frame = cv2.flip(frame, 1)
+        if self.camera.get('vertical_flip'):
+            frame=cv2.flip(frame,0)
         return frame
+
+    def progression(self):
+        """Decoder presentation timestamp when exposed; zero alone is not evidence of a freeze."""
+        prop=getattr(cv2,'CAP_PROP_PTS',None)
+        if prop is None or self.kind not in ('rtsp','ip'):return None
+        value=self.cap.get(prop)
+        return value if math.isfinite(value) and value>0 else None

@@ -18,6 +18,7 @@ class CameraManager(QObject):
         self.synchronized = cfg["system"]["video_mode"]
         self.inference_fps = cfg["system"]["inference_fps"]
         self.workers = []
+        self.worker_lock = Lock()
         self.stopping = Event()
         self.consumed = Event()
         self.lock = Lock()
@@ -28,28 +29,42 @@ class CameraManager(QObject):
         self.samples = {name: deque(maxlen=240) for name in self.cameras}
 
     def start(self):
-        if self.workers:
-            return
-        self.stopping.clear()
-        if self.synchronized:
-            enabled = {k: v for k, v in self.cameras.items() if v['type'] != 'disabled'}
-            if enabled:
-                self.workers.append(PlaybackWorker(self, enabled, self.inference_fps))
-        else:
+        with self.worker_lock:
+            self.workers = [w for w in self.workers if w.isRunning()]
+            self.stopping.clear()
+            if self.synchronized:
+                if any(isinstance(w, PlaybackWorker) for w in self.workers):
+                    return
+                for worker in list(self.workers):
+                    worker.cancelled.set()
+                for worker in list(self.workers):
+                    worker.wait()
+                self.workers.clear()
+                enabled = {k: v for k, v in self.cameras.items() if v['type'] != 'disabled'}
+                if enabled:
+                    worker = PlaybackWorker(self, enabled, self.inference_fps)
+                    self.workers.append(worker)
+                    worker.start()
+                return
+            running = {getattr(w, 'name', None) for w in self.workers}
             for name, camera in self.cameras.items():
+                if name in running:
+                    continue
                 if camera["type"] == "disabled":
                     self.connection(name, "Disabled", "Disabled in camera configuration")
                 else:
-                    self.workers.append(CameraWorker(self, name, camera))
-        for worker in self.workers:
-            worker.start()
+                    worker = CameraWorker(self, name, camera)
+                    self.workers.append(worker)
+                    worker.start()
 
     def stop(self):
         self.stopping.set()
         self.consumed.set()
-        for worker in self.workers:
+        with self.worker_lock:
+            workers = list(self.workers)
+            self.workers.clear()
+        for worker in workers:
             worker.wait()
-        self.workers.clear()
         with self.lock:
             self.frames.clear()
             self.pending.clear()
@@ -87,25 +102,50 @@ class CameraManager(QObject):
         with self.lock:
             return self.frames.get(name)
 
-    def reconnect(self, name):
+    def _stop_worker(self, name):
+        removed = []
+        with self.worker_lock:
+            for worker in list(self.workers):
+                if getattr(worker, 'name', None) == name:
+                    worker.cancelled.set()
+                    self.workers.remove(worker)
+                    removed.append(worker)
+        for worker in removed:
+            worker.wait()
+
+    def reconnect(self, name, camera_cfg=None, allow_direct_url=False):
         if self.synchronized:
             raise ValueError('Restart monitoring to restart synchronized playback.')
-        if self.stopping.is_set() or name not in self.cameras:
+        if self.stopping.is_set():
             return
-        for worker in list(self.workers):
-            if getattr(worker, 'name', None) == name:
-                worker.cancelled.set(); worker.wait(); self.workers.remove(worker)
-        self.connection(name, 'Connecting', 'Operator requested reconnection')
-        if self.cameras[name]['type'] != 'disabled':
-            worker = CameraWorker(self, name, self.cameras[name]); self.workers.append(worker); worker.start()
+        if camera_cfg is not None:
+            with self.lock:
+                self.cameras[name] = deepcopy(camera_cfg)
+                self.sequences.setdefault(name, 0)
+                self.dropped.setdefault(name, 0)
+                self.samples.setdefault(name, deque(maxlen=240))
+        if name not in self.cameras:
+            return
+        self._stop_worker(name)
+        if self.stopping.is_set():
+            return
+        camera = deepcopy(self.cameras[name])
+        if camera['type'] == 'disabled':
+            self.connection(name, 'Disabled', 'Disabled in camera configuration')
+            return
+        self.connection(name, 'Connecting', 'Operator requested connection')
+        worker = CameraWorker(self, name, camera, allow_direct_url=allow_direct_url)
+        with self.worker_lock:
+            if self.stopping.is_set():
+                return
+            self.workers.append(worker)
+            worker.start()
 
-    def disconnect(self, name):
+    def disconnect(self, name, reason='Disconnected by operator'):
         if self.synchronized:
-            raise ValueError('Simulated individual disconnection is unavailable in synchronized playback.')
-        for worker in list(self.workers):
-            if getattr(worker, 'name', None) == name:
-                worker.cancelled.set(); worker.wait(); self.workers.remove(worker)
-        self.connection(name, 'Offline', 'DEVELOPMENT: simulated disconnection; use Reconnect to restore')
+            raise ValueError('Individual disconnection is unavailable in synchronized playback.')
+        self._stop_worker(name)
+        self.connection(name, 'Disconnected', reason)
 
     def take(self):
         """Nonblocking, single-consumer read. Synchronized tests yield pairs or nothing."""
@@ -125,4 +165,6 @@ class CameraManager(QObject):
     def stats(self):
         with self.lock:
             return {name: {"fps": self._rate(name), "dropped": self.dropped[name],
+                           'frame_age': max(0,monotonic()-self.samples[name][-1]) if self.samples[name] else None,
+                           'worker_alive':any(getattr(w,'name',None)==name and w.isRunning() for w in self.workers),
                            "queue": int(name in self.pending)} for name in self.cameras}

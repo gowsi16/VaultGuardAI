@@ -16,8 +16,8 @@ class NotificationService(QObject):
         if alerts and alerts[-1]["id"] != self.latest:
             self.latest = alerts[-1]["id"]
             self.window.statusBar().showMessage(f"{session['id']}    •    {alerts[-1]['name']}", 10000)
-            if self.window.stack.currentIndex() != 2:
-                self.window.buttons[2].setText("  Alerts    •")
+            if self.window.stack.currentIndex() != 5:
+                self.window.buttons[5].setText("  Alerts    •")
             else:
                 self.window.alerts.refresh()
         if session and session["status"] != "ACTIVE" and self.window.stack.currentIndex() == 1:

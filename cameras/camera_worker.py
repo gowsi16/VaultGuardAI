@@ -9,6 +9,25 @@ from PySide6.QtCore import QThread
 from .video_source import VideoSource
 
 
+class StreamProgress:
+    def __init__(self,timeout=5):
+        self.timeout=timeout
+        self.previous=None
+        self.changed=None
+        self.established=False
+
+    def frozen(self,progress,now):
+        if progress is None:return False
+        if self.previous is None or progress!=self.previous:
+            self.established=self.previous is not None
+            self.previous=progress;self.changed=now
+            return False
+        return self.established and now-self.changed>=self.timeout
+
+
+class FrozenStream(OSError):pass
+
+
 def describe(image, fps, suffix=""):
     height, width = image.shape[:2]
     rate = f"{fps:.1f} FPS" if fps else "Measuring FPS"
@@ -16,9 +35,10 @@ def describe(image, fps, suffix=""):
 
 
 class CameraWorker(QThread):
-    def __init__(self, receiver, name, camera):
+    def __init__(self, receiver, name, camera, *, allow_direct_url=False):
         super().__init__()
         self.receiver, self.name, self.camera = receiver, name, camera
+        self.allow_direct_url = allow_direct_url
         self.cancelled = Event()
         self.setObjectName(f"capture-{name}")
 
@@ -26,9 +46,11 @@ class CameraWorker(QThread):
         receiver, name, camera = self.receiver, self.name, self.camera
         stopping = StopSignal(receiver.stopping, self.cancelled)
         recorded = camera["type"] == "file"
+        failures=0
         while not stopping.is_set():
             try:
-                with VideoSource(camera) as source:
+                with VideoSource(camera, allow_direct_url=self.allow_direct_url) as source:
+                    progress=StreamProgress(camera.get('freeze_seconds',5))
                     start = monotonic()
                     last_status = None
                     count = 0
@@ -43,17 +65,21 @@ class CameraWorker(QThread):
                             raise OSError("Frame unavailable")
                         stamp = datetime.now().astimezone()
                         now = monotonic()
+                        if progress.frozen(source.progression(),now):
+                            raise FrozenStream()
+                        failures=0
                         count += 1
                         fps = receiver.publish({name: frame}, stamp)[name]
                         if last_status is None or now - last_status >= 2:
                             receiver.connection(name, "Live", describe(frame, fps or source.fps))
                             last_status = now
-            except Exception:
+            except Exception as exc:
                 # Backend exceptions can contain credentials, file names or camera URLs.
                 info = ("Cannot read video. Check file and offset." if recorded else
                         "Camera unavailable. Check device, URL and credentials.")
-                delay = camera["reconnect_seconds"]
-                receiver.connection(name, "Offline", f"{info} Retrying in {delay:g} s.")
+                delay = min(60,camera["reconnect_seconds"]*2**min(failures,5))
+                failures+=1
+                receiver.connection(name, "Frozen" if isinstance(exc,FrozenStream) else "Offline", f"{info} Retrying in {delay:g} s.")
                 if not camera.get('auto_reconnect', True):
                     return
                 stopping.wait(delay)

@@ -1,6 +1,7 @@
 import pytest
 
-from config import camera_url, load_config, save_config
+from config import (camera_url, load_config, normalize_camera_url,
+                    parse_camera_url_parts, save_config, url_needs_protection)
 
 
 def test_yaml_round_trip(tmp_path):
@@ -44,6 +45,34 @@ def test_env_credentials(tmp_path, monkeypatch):
     assert camera_url(camera) == url
     save_config(tmp_path, cfg)
     assert "secret" not in (tmp_path / "storage" / "settings.yaml").read_text()
+
+
+def test_normalize_and_parse_ip_camera_url(monkeypatch):
+    raw = "rtsp://admin:Admin@123@192.168.29.219:554/cam/realmonitor?channel=1&subtype=0"
+    expected = "rtsp://admin:Admin%40123@192.168.29.219:554/cam/realmonitor?channel=1&subtype=0"
+    assert normalize_camera_url(raw) == expected
+    assert normalize_camera_url(expected) == expected
+    assert normalize_camera_url("rtsp://admin:Admin#123@192.168.29.219:554/cam/realmonitor?channel=1&subtype=0") == (
+        "rtsp://admin:Admin%23123@192.168.29.219:554/cam/realmonitor?channel=1&subtype=0"
+    )
+    assert parse_camera_url_parts(raw) == {
+        "scheme": "rtsp",
+        "host": "192.168.29.219",
+        "port": "554",
+        "username": "admin",
+        "password": "Admin@123",
+        "stream": "/cam/realmonitor?channel=1&subtype=0",
+    }
+    assert url_needs_protection(raw)
+    assert url_needs_protection("rtsp://192.168.29.219:554/cam/realmonitor?channel=1&subtype=0")
+    assert not url_needs_protection("rtsp://192.168.29.219:554/live")
+
+    cam = {"type": "ip", "url": raw}
+    with pytest.raises(ValueError, match="environment variable"):
+        camera_url(cam)
+    assert camera_url(cam, allow_direct=True) == expected
+    monkeypatch.setenv("IP_CAM_TEST", raw)
+    assert camera_url({"type": "ip", "url": "${IP_CAM_TEST}"}) == expected
 
 
 @pytest.mark.parametrize("section,key,value", [

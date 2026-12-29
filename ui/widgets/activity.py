@@ -33,7 +33,7 @@ def heading(title, name):
     symbol.setPixmap(icon(name, "#316de2", 18).pixmap(18))
     row.addWidget(symbol)
     label = QLabel(title)
-    label.setStyleSheet("font-size:14px; font-weight:650; color:#142a46;")
+    label.setStyleSheet("font-size:14px; font-weight:650; color:#e0ebf8;")
     row.addWidget(label)
     row.addStretch()
     return row
@@ -76,7 +76,7 @@ class EventDelegate(QStyledItemDelegate):
         painter.setPen(QColor("#66778e"))
         align = Qt.AlignLeft | Qt.AlignVCenter
         painter.drawText(rect, align, time)
-        painter.setPen(QColor("#1d334f" if event.get("time") else "#60748a"))
+        painter.setPen(QColor("#c9daef" if event.get("time") else "#60748a"))
         title = rect.adjusted(86, 0, -width - 8, 0)
         painter.drawText(title, align, painter.fontMetrics().elidedText(name, Qt.ElideRight, title.width()))
         painter.restore()

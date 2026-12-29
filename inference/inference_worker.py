@@ -48,6 +48,8 @@ class InferenceWorker(QThread):
         self.tracker = None
         self.entrance = EntranceEngine(cfg)
         self.captured = {}
+        self.camera_metrics={}
+        self.camera_samples={}
         self.lost = {name: Event() for name in cfg["cameras"]}
         self.setObjectName("cpu-inference")
 
@@ -88,33 +90,68 @@ class InferenceWorker(QThread):
     def observe(self, frames, tracking):
         observations = {}
         futures = {}
+        if self.cfg.get('_phase2') and hasattr(self.sessions,'person_monitor'):
+            monitor=self.sessions.person_monitor
+            frames=dict(sorted(frames.items(),key=lambda item: monitor.zones.get(monitor.cameras.get(item[0]),{}).get('zone_type')!='vault_entrance'))
         for name, (_, stamp, frame) in frames.items():
+            started=monotonic()
             if self.lost[name].is_set():
                 self.lost[name].clear()
                 if self.tracker is not None:
                     self.tracker.reset(name)
                 if name == "entrance":
                     self.entrance.reset(self.entrance.count)
+            if self.cfg.get('_phase2') and 'person' in self.models and hasattr(self.models['person'],'options'):
+                self.models['person'].options['imgsz']=self.cfg['cameras'][name].get('inference_resolution',640)
             detections = self.detect("person", frame)
             observations[name] = Observation(stamp, frame, valid=detections is not None)
             if detections is not None:
                 observations[name].detections = detections
                 futures[name] = tracking.submit(self.tracker.update, name, detections, frame.shape)
+            from collections import deque
+            samples=self.camera_samples.setdefault(name,deque(maxlen=30));samples.append(monotonic())
+            self.camera_metrics[name]=dict(fps=(len(samples)-1)/(samples[-1]-samples[0]) if len(samples)>1 else 0,
+                detector_latency_ms=(monotonic()-started)*1000,last_inference=stamp.isoformat())
         if "vault" in observations:
             vault = observations["vault"]
             vault.door = self.detect("door", vault.frame)
         for name, future in futures.items():
             observations[name].tracks = future.result()
         entrance = observations.get("entrance")
-        if entrance and entrance.valid:
+        if entrance and entrance.valid and not self.cfg.get('_phase2'):
             self.presentation(entrance)
-        for obs in observations.values():
+        for name,obs in observations.items():
             if obs.valid and obs.tracks:
-                obs.cards = self.detect('id_card', obs.frame) or []
-                obs.faces = self.detect('face', obs.frame) or []
+                if self.cfg.get('_phase2'):
+                    monitor=getattr(self.sessions,'person_monitor',None)
+                    zone=monitor.zones.get(monitor.cameras.get(name),{}) if monitor else {}
+                    if zone.get('zone_type')=='vault_entrance':
+                        self.evidence_observations(name,obs)
+                else:
+                    obs.cards = self.detect('id_card', obs.frame) or []
+                    obs.faces = self.detect('face', obs.frame) or []
                 obs.card_available = 'id_card' in self.models
                 obs.face_available = 'face' in self.models
         return observations
+
+    def evidence_observations(self,name,obs):
+        height,width=obs.frame.shape[:2]
+        for box in obs.tracks.values():
+            x1,y1,x2,y2=map(int,box[:4])
+            x1,y1=max(0,x1),max(0,y1);x2,y2=min(width,x2),min(height,y2)
+            if x2<=x1 or y2<=y1:continue
+            for face in self.detect('face',obs.frame[y1:y2,x1:x2]) or []:
+                obs.faces.append((face[0]+x1,face[1]+y1,face[2]+x1,face[3]+y1,*face[4:]))
+        region=self.cfg['roi'][name].get('presentation')
+        monitor=getattr(self.sessions,'person_monitor',None)
+        if monitor:
+            region=next((r['points'] for r in monitor.regions if r['camera_id']==name and r['kind']=='presentation'),region)
+        if region:
+            x1=max(0,int(min(p[0] for p in region)*width));x2=min(width,int(max(p[0] for p in region)*width))
+            y1=max(0,int(min(p[1] for p in region)*height));y2=min(height,int(max(p[1] for p in region)*height))
+            if x2>x1 and y2>y1:
+                for card in self.detect('id_card',obs.frame[y1:y2,x1:x2]) or []:
+                    obs.cards.append((card[0]+x1,card[1]+y1,card[2]+x1,card[3]+y1,*card[4:]))
 
     def presentation(self, obs):
         shape = obs.frame.shape
@@ -134,8 +171,9 @@ class InferenceWorker(QThread):
     def show_tracks(self, observations):
         for name, obs in observations.items():
             boxes = [(*box, f'{name}:{key}') for key, box in obs.tracks.items()]
-            boxes.extend((*card[:4], 'ID card') for card in obs.cards)
-            boxes.extend((*face[:4], 'Face') for face in obs.faces)
+            if not self.cfg.get('_phase2') or self.cfg['system']['developer_mode']:
+                boxes.extend((*card[:4], 'ID card') for card in obs.cards)
+                boxes.extend((*face[:4], 'Face') for face in obs.faces)
             self.overlays.emit(name, boxes)
 
     def run(self):

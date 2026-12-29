@@ -16,16 +16,21 @@ from ui.roi_editor import Canvas
 
 
 DEFINITIONS = {
-    'zones': [('id', ''), ('name', ''), ('enabled', True), ('vault', False), ('credential_window', 15.0)],
+    'zones': [('id', ''), ('name', ''), ('enabled', True), ('vault', False),
+              ('zone_type', ('custom','vault_inside','vault_entrance','branch_entrance')),
+              ('camera_id','@cameras'),
+              ('occupancy_zone', ''), ('credential_window', 15.0)],
     'zone_transitions': [('id', ''), ('source', '@zones'), ('destination', '@zones'),
                          ('minimum', 0.0), ('maximum', 60.0), ('allowed', True)],
     'configured_cameras': [('id', '@cameras'), ('zone_id', '@zones'), ('counts_crossings', True)],
     'employees': [('id', ''), ('name', ''), ('photo', ''), ('designation', ''), ('branch_id', ''),
                   ('branch_name', ''), ('rfid', ''), ('zones', []), ('vault_access', False),
                   ('issued', ''), ('expires', ''), ('active', True), ('revoked', False), ('remarks', '')],
-    'rfid_readers': [('id', ''), ('name', ''), ('type', ('simulator', 'keyboard', 'serial', 'tcp', 'uhf', 'sdk')),
+    'rfid_readers': [('id', ''), ('name', ''), ('type', ('sdk', 'keyboard', 'serial', 'tcp', 'uhf')),
                      ('enabled', True), ('zone_id', '@zones'), ('camera_id', '@optional_cameras'),
-                     ('ip', ''), ('port', 0.0), ('serial_port', ''), ('baud_rate', 9600.0),
+                     ('manufacturer',''), ('model',''), ('sdk_location',''),
+                     ('ip', ''), ('port', 0.0), ('serial_port', ''), ('baud_rate', 0.0),
+                     ('presence_timeout',15.0), ('reconnect_seconds',3.0),
                      ('antenna', ''), ('timeout', 3.0), ('duplicate_seconds', 2.0),
                      ('strength_threshold', -999.0), ('association_seconds', 2.0)],
     'rules': [('id', ''), ('name', ''), ('description', ''), ('zone_id', '@zones'),
@@ -174,6 +179,11 @@ class ConfigPage(QWidget):
         button(toolbar, 'Edit', lambda: self.edit(True))
         button(toolbar, 'Disable / revoke', self.disable)
         button(toolbar, 'Refresh', self.refresh)
+        if table=='rules':
+            button(toolbar,'Test rule',self.test_rule)
+            button(toolbar,'Restore version',self.rollback_rule)
+            button(toolbar,'Restore default',self.default_rule)
+        if table=='zones':button(toolbar,'Remove (archive)',self.archive)
         if table == 'employees':
             button(toolbar, 'Register latest RFID scan', self.register_scan)
             button(toolbar, 'Visit history', lambda: self.history_requested.emit(self.selected()['id']) if self.selected() else None)
@@ -225,10 +235,55 @@ class ConfigPage(QWidget):
         dialog.fields['rfid'].setText(reads[0]['uid'])
         if dialog.exec(): self.refresh(); self.changed.emit()
 
+    def archive(self):
+        value=self.selected()
+        if not value:return
+        value.update(enabled=False,archived=True)
+        self.store.save('zones',value);self.refresh();self.changed.emit()
+
+    def test_rule(self):
+        value=self.selected()
+        if not value:return
+        from core.rules import RuleEngine
+        dialog=QDialog(self);dialog.setWindowTitle('Rule preview — no alerts or evidence written')
+        layout=QVBoxLayout(dialog);form=QFormLayout();layout.addLayout(form);fields={}
+        for condition in value['conditions']:
+            key=condition['field']
+            if key in fields:continue
+            field=QLineEdit(json.dumps(condition.get('value',True)));fields[key]=field
+            form.addRow(key.replace('_',' ').title(),field)
+        result=QLabel();layout.addWidget(result)
+        def evaluate():
+            try:
+                context={key:json.loads(field.text()) for key,field in fields.items()}
+                matched=RuleEngine(self.store).test(value,context,datetime.now().astimezone())
+                result.setText(('Condition matches' if matched else 'Condition does not match')+'; duration/grace apply during live monitoring.')
+            except ValueError:result.setText('Enter a number, true, false, or null for unavailable.')
+        test=QPushButton('Evaluate condition');test.clicked.connect(evaluate);layout.addWidget(test)
+        dialog.exec()
+
+    def rollback_rule(self):
+        from PySide6.QtWidgets import QInputDialog
+        value=self.selected()
+        if not value:return
+        version,ok=QInputDialog.getInt(self,'Restore rule version','Previous version:',1,1,value.get('version',1))
+        if ok:
+            try:self.store.rollback_rule(value['id'],version);self.refresh();self.changed.emit()
+            except ValueError as exc:QMessageBox.warning(self,'Rule version',str(exc))
+
+    def default_rule(self):
+        from core.rules import phase2_rules,default_rules
+        value=self.selected()
+        if not value:return
+        zone=next(z for z in self.store.configs('zones') if z['id']==value['zone_id'])
+        choices=phase2_rules(zone) if value['id'].startswith('phase2-') else default_rules(zone['id'])
+        template=next((r for r in choices if r['id']==value['id']),None)
+        if template:self.store.save('rules',template);self.refresh();self.changed.emit()
+
 
 class RegionsPage(QWidget):
     changed = Signal()
-    KINDS = ('detection', 'approach', 'rfid', 'presentation', 'restricted', 'exclusion', 'entry_line', 'exit_line', 'direction')
+    KINDS = ('detection', 'approach', 'rfid', 'presentation', 'outside', 'transition', 'inside', 'line', 'restricted', 'exclusion', 'entry_line', 'exit_line', 'direction')
 
     def __init__(self, store, cfg):
         super().__init__()
@@ -248,7 +303,7 @@ class RegionsPage(QWidget):
         self.load()
 
     def load(self):
-        line = self.kind.currentText() in ('entry_line', 'exit_line', 'direction')
+        line = self.kind.currentText() in ('entry_line', 'exit_line', 'direction', 'line')
         key = 'line' if line else 'entrance'
         value = next((v for v in self.store.configs('detection_regions') if v['id'] == self.identity()), None)
         self.canvas.shapes = {key: deepcopy(value['points']) if value else [], 'ignored': []}
@@ -416,13 +471,26 @@ class RFIDPage(QWidget):
         layout.addWidget(self.config, 2)
         row = QHBoxLayout(); layout.addLayout(row)
         self.reader = QComboBox(); row.addWidget(self.reader)
-        self.uid = QLineEdit(); self.uid.setPlaceholderText('Keyboard scan or simulator UID/EPC'); row.addWidget(self.uid)
+        self.uid = QLineEdit(); self.uid.setPlaceholderText('Physical keyboard-wedge UID/EPC'); row.addWidget(self.uid)
         button(row, 'Submit read', self.submit)
         self.uid.returnPressed.connect(self.submit)
-        self.status = QLabel('Simulator reads are marked simulated. Physical protocols require an installed adapter.')
+        button(row, 'Register Tag', self.register_tag)
+        self.status = QLabel('Physical reader SDK adapter required unless using a keyboard-wedge reader.')
         layout.addWidget(self.status)
         self.reads = AuditPage(store, 'rfid_reads', open_evidence); layout.addWidget(self.reads, 2)
         self.config.changed.connect(self.refresh); self.refresh()
+
+    def register_tag(self):
+        from PySide6.QtWidgets import QInputDialog
+        uid, ok = QInputDialog.getText(self,'Register Tag','Tag UID/EPC:',text=self.uid.text())
+        if not ok: return
+        label, ok = QInputDialog.getText(self,'Register Tag','Optional label:')
+        if not ok: return
+        try:
+            self.config.store.register_tag(uid,label)
+            self.status.setText('Tag registered. Registration does not create a physical entry.')
+        except ValueError as exc:
+            self.status.setText(str(exc))
 
     def refresh(self):
         current = self.reader.currentText(); self.reader.clear()

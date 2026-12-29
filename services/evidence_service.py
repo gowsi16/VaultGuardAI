@@ -42,6 +42,9 @@ class EvidenceService:
         """Return a relative path only after the complete JPEG has been published."""
         return self._worker.submit(self._write, sid, stem, image).result()
 
+    def submit(self, sid, stem, image):
+        return self._worker.submit(self._write,sid,stem,image.copy())
+
     def save_video(self, sid, stem, samples):
         return self._worker.submit(self._video, sid, stem, samples).result()
 

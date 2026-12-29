@@ -49,6 +49,66 @@ from .enterprise_schema import SQL
 
 MIGRATIONS.append(SQL)
 
+# Phase 2 operational configuration.  These tables are deliberately additive:
+# legacy sessions and enterprise records remain untouched and readable.
+MIGRATIONS.append("""
+CREATE TABLE phase2_camera_config(
+    id TEXT PRIMARY KEY, name TEXT NOT NULL, zone_id TEXT, config TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1, created TEXT NOT NULL, updated TEXT NOT NULL
+);
+CREATE TABLE phase2_zone_config(
+    id TEXT PRIMARY KEY, name TEXT NOT NULL, zone_type TEXT NOT NULL,
+    camera_id TEXT UNIQUE, rfid_reader_id TEXT, config TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1, created TEXT NOT NULL, updated TEXT NOT NULL
+);
+CREATE TABLE phase2_roi_config(
+    id TEXT PRIMARY KEY, camera_id TEXT NOT NULL, zone_id TEXT NOT NULL,
+    kind TEXT NOT NULL, points TEXT NOT NULL, updated TEXT NOT NULL
+);
+CREATE TABLE phase2_rfid_config(
+    id TEXT PRIMARY KEY, name TEXT NOT NULL, zone_id TEXT, config TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1, updated TEXT NOT NULL
+);
+CREATE TABLE phase2_health_events(
+    id TEXT PRIMARY KEY, component TEXT NOT NULL, status TEXT NOT NULL,
+    observed TEXT NOT NULL, details TEXT NOT NULL, time TEXT NOT NULL
+);
+CREATE TABLE phase2_manual_corrections(
+    id TEXT PRIMARY KEY, subject TEXT NOT NULL, previous_value TEXT NOT NULL,
+    corrected_value TEXT NOT NULL, reason TEXT NOT NULL, operator TEXT NOT NULL,
+    time TEXT NOT NULL, evidence TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX phase2_health_time ON phase2_health_events(time);
+""")
+
+
+MIGRATIONS.append("""
+CREATE TABLE combined_sessions(
+ id TEXT PRIMARY KEY, zone_id TEXT NOT NULL, start TEXT NOT NULL, end TEXT,
+ entries INTEGER NOT NULL DEFAULT 0, exits INTEGER NOT NULL DEFAULT 0,
+ peak INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL, report TEXT
+);
+CREATE UNIQUE INDEX combined_active ON combined_sessions(zone_id) WHERE end IS NULL;
+CREATE TABLE visit_sessions(visit_id TEXT PRIMARY KEY REFERENCES visits(id), session_id TEXT REFERENCES combined_sessions(id));
+CREATE TABLE occupancy_baselines(zone_id TEXT PRIMARY KEY REFERENCES zones(id), value INTEGER NOT NULL CHECK(value>=0), known INTEGER NOT NULL, time TEXT NOT NULL);
+CREATE TABLE tag_registry(uid TEXT PRIMARY KEY REFERENCES rfid_credentials(uid), label TEXT NOT NULL, enabled INTEGER NOT NULL);
+CREATE TABLE rfid_presence(reader_id TEXT NOT NULL REFERENCES rfid_readers(id), uid TEXT NOT NULL,
+ first_seen TEXT NOT NULL, last_seen TEXT NOT NULL, read_count INTEGER NOT NULL,
+ status TEXT NOT NULL, antenna TEXT, strength REAL, PRIMARY KEY(reader_id,uid));
+CREATE TABLE evidence_samples(evidence_id TEXT PRIMARY KEY REFERENCES evidence_records(id),
+ camera_id TEXT NOT NULL, score REAL NOT NULL, digest TEXT NOT NULL, event_id TEXT,
+ UNIQUE(event_id,camera_id,digest));
+CREATE TABLE configuration_history(id TEXT PRIMARY KEY, subject TEXT NOT NULL, time TEXT NOT NULL, config TEXT NOT NULL);
+""")
+
+
+MIGRATIONS.append("""
+CREATE TABLE recordings(id TEXT PRIMARY KEY, session_id TEXT, camera_id TEXT NOT NULL,
+ start TEXT NOT NULL, end TEXT, path TEXT NOT NULL, status TEXT NOT NULL,
+ kind TEXT NOT NULL, dropped INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX recording_session ON recordings(session_id);
+""")
+
 
 def migrate(conn):
     version = conn.execute("PRAGMA user_version").fetchone()[0]

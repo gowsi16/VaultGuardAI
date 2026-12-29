@@ -28,6 +28,8 @@ def test_start_restart_and_exit_without_models_or_hardware(tmp_path):
     class CheckedWindow(main.MainWindow):
         def showMaximized(self):
             super().showMaximized()
+            assert self.start_button.isEnabled()
+            QTimer.singleShot(0,self.start_button.click)
             QTimer.singleShot(1500, self.inspect_window)
         def inspect_window(self):
             seen.append((
@@ -42,7 +44,7 @@ def test_start_restart_and_exit_without_models_or_hardware(tmp_path):
 
     main.MainWindow = CheckedWindow
     assert main.main() == 0
-    assert seen == [("SYSTEM READY", "WAITING FOR PERSON", "Missing", "Offline", True)] * 2, seen
+    assert seen == [("PHASE 2", "Monitoring active", "Missing", "Offline", True)] * 2, seen
     assert not (main.ROOT / "storage" / "monitor.lock").exists()
     """
     env = dict(os.environ, QT_QPA_PLATFORM="offscreen")

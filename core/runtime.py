@@ -15,6 +15,8 @@ class Runtime(QObject):
     def __init__(self, root, cfg, db, window):
         super().__init__(window)
         self.cfg = deepcopy(cfg)
+        self.started=False
+        self.closed=False
         self.db = db
         self.window = window
         self.cameras = CameraManager(self.cfg)
@@ -51,10 +53,21 @@ class Runtime(QObject):
         self.enterprise = EnterpriseRuntime(self)
 
     def start(self):
+        if self.closed:
+            self.window.restart_requested.emit()
+            return
+        if self.started:return
+        self.started=True
+        self.window.start_button.setEnabled(False)
+        self.window.stop_button.setEnabled(True)
         self.exports.resume()
         self.cameras.start()
         self.inference.start()
         self.timer.start()
+
+    def ensure_preview(self):
+        if not self.closed and not self.timer.isActive():
+            self.timer.start()
 
     @Slot(str)
     def export_done(self, message):
@@ -71,8 +84,11 @@ class Runtime(QObject):
             self.enterprise.submit(self.sessions.person_monitor.health, name, status, datetime.now().astimezone())
         if status != "Live":
             self.overlays.pop(name, None)
-            self.inference.lost[name].set()
+            self.shown.pop(name, None)
+            if name in self.inference.lost:
+                self.inference.lost[name].set()
             self.sessions.interrupt(name, status)
+            self.window.clear_frame(name)
         self.window.set_camera(name, status, details)
 
     @Slot(float, float)
@@ -100,7 +116,7 @@ class Runtime(QObject):
 
     def render(self):
         refreshed = False
-        for name in self.cfg["cameras"]:
+        for name in list(self.cameras.cameras):
             latest = self.cameras.latest(name)
             if latest is not None and self.shown.get(name) != latest[0]:
                 self.shown[name] = latest[0]
@@ -115,6 +131,11 @@ class Runtime(QObject):
             self.metrics()
 
     def stop(self):
+        if self.closed:return
+        self.closed=True
+        self.window.start_button.setEnabled(True)
+        self.window.start_button.setText('Restart Monitoring')
+        self.window.stop_button.setEnabled(False)
         self.timer.stop()
         self.enterprise.stop()
         self.inference.stop()

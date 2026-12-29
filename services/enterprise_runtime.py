@@ -5,13 +5,14 @@ from time import monotonic
 import getpass
 
 from PySide6.QtCore import QObject, QTimer, Signal
-from services.rfid import create_reader
+from services.rfid import ReaderWorker
 from services.enterprise_exports import export
 
 
 class EnterpriseRuntime(QObject):
     notice = Signal(str)
     summary_ready = Signal(dict)
+    test_finished = Signal(str, bool, str)
 
     def __init__(self, runtime):
         super().__init__(runtime)
@@ -31,8 +32,9 @@ class EnterpriseRuntime(QObject):
         self.pages.people.association_requested.connect(self.associate)
         self.pages.visits.exit_requested.connect(self.resolve_exit)
         runtime.window.camera_page.test_requested.connect(self.test_camera)
-        runtime.window.camera_page.reconnect_requested.connect(lambda name: self.submit(runtime.cameras.reconnect, name))
-        runtime.window.camera_page.disconnect_requested.connect(lambda name: self.submit(runtime.cameras.disconnect, name))
+        runtime.window.camera_page.connect_requested.connect(self.connect_camera)
+        runtime.window.camera_page.disconnect_requested.connect(self.disconnect_camera)
+        self.test_finished.connect(runtime.window.camera_page.set_test_result)
         for page in (self.pages.people, self.pages.visits):
             page.export_requested.connect(self.report)
         self.ready = False
@@ -41,6 +43,11 @@ class EnterpriseRuntime(QObject):
         self.summary_ready.connect(self.pages.overview.update_state)
         self.summary_ready.connect(self.live_overlays)
         self.pages.people.merge_requested.connect(self.merge)
+        runtime.window.reports_page.requested.connect(self.phase2_report)
+        runtime.window.live.correction_requested.connect(self.correct_occupancy)
+        self.automatic_future=None
+        self.next_automatic=0
+        self.started_at=monotonic()
         self.timer.start()
 
     def submit(self, function, *args):
@@ -56,32 +63,42 @@ class EnterpriseRuntime(QObject):
             QApplication.beep()
 
     def live_overlays(self, state):
-        self.runtime.labels = {p['track']: f"{p['track']} {p['employee'] or 'Unknown'} | {p['verification']} | {p['dwell']}s" for p in state['people']}
+        self.runtime.labels = {p['track']: 'P'+p['track'].split(':')[-1].zfill(3) for p in state['people']}
         for name, camera in self.runtime.window.live.cameras.items():
             camera.visible = sum(p['track'].startswith(name+':') and p['tracking']=='Tracked' for p in state['people'])
+            if self.runtime.cfg.get('_phase2'):
+                records=[p for p in state['people'] if p['track'].startswith(name+':')]
+                camera.info.setText('\n'.join(f"{self.runtime.labels[p['track']]} | RFID: {p['rfid']} | Dwell: {p['dwell']} s\n{p['instruction']}" for p in records[:4]) or 'No active tracked persons')
+                camera.info.show()
             camera.repaint_views()
 
     def reload(self):
         if not self.ready: return
+        if self.runtime.cfg.get('_phase2') and monotonic()>=self.next_automatic and (self.automatic_future is None or self.automatic_future.done()):
+            if self.automatic_future:
+                try:self.automatic_future.result()
+                except Exception:self.notice.emit('Automatic report failed; check storage and report settings.')
+            from services.phase2_reports import automatic
+            self.automatic_future=self.reports.submit(automatic,self.runtime.db)
+            self.next_automatic=monotonic()+30
         self.submit(self.runtime.sessions.person_monitor.reload)
         regions = self.pages.store.configs('detection_regions')
         for name, camera in self.runtime.window.live.cameras.items():
-            camera.regions = [r for r in regions if r['camera_id']==name]
-            if not camera.regions:
+            camera.regions = [r for r in regions if r['camera_id']==name] if self.runtime.cfg['system']['developer_mode'] else []
+            if not camera.regions and self.runtime.cfg['system']['developer_mode']:
                 camera.regions = [dict(kind=k, points=v) for k,v in self.runtime.cfg['roi'][name].items() if k not in ('reverse','ignored')]
         for reader in self.adapters.values(): reader.close()
         self.adapters.clear()
         self.reader_status.clear()
         for config in self.pages.store.configs('rfid_readers'):
             if not config.get('enabled', True): continue
-            reader = create_reader(config)
-            try:
-                reader.connect(); self.adapters[config['id']] = reader
-                self.reader_status[config['id']] = 'Ready (simulator)' if config['type']=='simulator' else 'Ready (keyboard input)'
-            except RuntimeError as exc:
-                self.reader_status[config['id']] = str(exc)
-                self.notice.emit(str(exc))
-            self.submit(self.runtime.sessions.person_monitor.reader_health, config['id'], config['id'] in self.adapters, datetime.now().astimezone())
+            if config['type']=='simulator' and self.runtime.cfg.get('_phase2'):
+                self.reader_status[config['id']] = 'Disabled: development adapter'
+                continue
+            reader = ReaderWorker(config)
+            reader.start()
+            self.adapters[config['id']] = reader
+            self.reader_status[config['id']] = 'Connecting'
         self.pages.rfid.status.setText('\n'.join(f'{k}: {v}' for k,v in self.reader_status.items()) or 'No enabled RFID readers configured.')
 
     def inject(self, reader, uid):
@@ -111,10 +128,20 @@ class EnterpriseRuntime(QObject):
                 state['cameras'] = sum(s=='Live' for s in self.runtime.window.camera_states.values())
                 state['readers'] = len(self.adapters)
                 import psutil
+                import shutil
+                disk=shutil.disk_usage(self.runtime.db.directory)
+                recorder=getattr(self.runtime.sessions,'recording',None)
                 state['health'] = dict(cameras=self.runtime.cameras.stats(), connections=self.runtime.window.camera_states,
                                        models=self.runtime.window.model_states, readers=self.reader_status,
                                        cpu=psutil.cpu_percent(), memory_mib=round(psutil.Process().memory_info().rss/1048576, 1),
-                                       command_queue=len(self.pending))
+                                       command_queue=len(self.pending),uptime_seconds=round(monotonic()-self.started_at),
+                                       ram_used_percent=psutil.virtual_memory().percent,
+                                       storage_free_gib=round(disk.free/1073741824,2),storage_used_gib=round(disk.used/1073741824,2),
+                                       inference=dict(self.runtime.inference.camera_metrics),
+                                       inference_worker=self.runtime.inference.isRunning(),database='Available',
+                                       recording_worker=recorder.thread.is_alive() if recorder else False,
+                                       recording_queue=recorder.queue.qsize() if recorder else 0,
+                                       recording_dropped=recorder.dropped if recorder else 0)
                 self.pages.health.setPlainText(__import__('json').dumps(state['health'], indent=2))
                 self.summary_ready.emit(state)
             except Exception:
@@ -123,10 +150,18 @@ class EnterpriseRuntime(QObject):
         if self.summary_future is None and monotonic() >= self.next_summary:
             self.next_summary = monotonic() + 1
             self.summary_future = self.runtime.sessions.worker.submit(self.runtime.sessions.person_monitor.summary, datetime.now().astimezone())
-        for adapter in self.adapters.values():
-            if len(self.pending) >= 16: break
-            read = adapter.poll()
-            if read: self.submit(self.runtime.sessions.person_monitor.rfid, read)
+        for reader_id, adapter in self.adapters.items():
+            for _ in range(8):
+                if len(self.pending) >= 16: break
+                item = adapter.poll()
+                if not item: break
+                kind, value = item
+                if kind=='read':
+                    self.submit(self.runtime.sessions.person_monitor.rfid,value)
+                else:
+                    self.reader_status[reader_id] = value
+                    self.submit(self.runtime.sessions.person_monitor.reader_health,reader_id,value=='Connected',datetime.now().astimezone())
+                    self.pages.rfid.status.setText('\n'.join(f'{k}: {v}' for k,v in self.reader_status.items()))
 
     def associate(self, journey, uid, reason):
         self.submit(self.runtime.sessions.person_monitor.manual_association, journey, uid, reason, getpass.getuser())
@@ -141,18 +176,41 @@ class EnterpriseRuntime(QObject):
         def check():
             from cameras.video_source import VideoSource
             try:
-                with VideoSource(config) as source:
+                with VideoSource(config, allow_direct_url=True) as source:
                     frame = source.read()
-                    if frame is None: raise OSError()
-                    return f'{name}: connection successful; {frame.shape[1]} x {frame.shape[0]} frame received.'
+                    if frame is None:
+                        raise OSError()
+                    message = f'{name}: connection successful; {frame.shape[1]} x {frame.shape[0]} frame received.'
+                    self.test_finished.emit(name, True, message)
+                    return message
             except Exception:
-                return f'{name}: connection test failed; check source and credentials.'
+                message = f'{name}: connection test failed; check source and credentials.'
+                self.test_finished.emit(name, False, message)
+                return message
         if len(self.pending) < 16:
             self.pending.append(self.reports.submit(check))
+
+    def connect_camera(self, name, config):
+        self.runtime.ensure_preview()
+        self.submit(self.runtime.cameras.reconnect, name, config, True)
+
+    def disconnect_camera(self, name):
+        self.submit(self.runtime.cameras.disconnect, name)
 
     def report(self, kind, reference, path):
         if len(self.pending) < 16:
             self.pending.append(self.reports.submit(export, self.runtime.db, kind, reference, path))
+
+    def phase2_report(self,kind,reference,path):
+        from services.phase2_reports import export as phase2_export
+        if len(self.pending)<16:
+            self.pending.append(self.reports.submit(phase2_export,self.runtime.db,kind,reference,path))
+
+    def correct_occupancy(self,zone,value,reason):
+        if not self.ready:
+            self.notice.emit('Start monitoring before reconciling occupancy.');return
+        from services.phase2 import reconcile
+        self.submit(reconcile,self.runtime.sessions.person_monitor,zone,value,reason,getpass.getuser())
 
     def stop(self):
         self.timer.stop()

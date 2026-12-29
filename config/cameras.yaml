@@ -1,4 +1,5 @@
 entrance:
+  ai_fps: 10
   type: usb
   index: 0
   url: ''
@@ -10,8 +11,21 @@ entrance:
   reconnect_seconds: 3.0
   offset_seconds: 0.0
 vault:
+  ai_fps: 6
   type: usb
   index: 1
+  url: ''
+  file: ''
+  resolution: [1920, 1080]
+  fps: 30
+  rotation: 0
+  flip: false
+  reconnect_seconds: 3.0
+  offset_seconds: 0.0
+branch:
+  ai_fps: 4
+  type: disabled
+  index: 2
   url: ''
   file: ''
   resolution: [1920, 1080]

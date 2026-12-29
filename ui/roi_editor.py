@@ -10,6 +10,7 @@ from ui.widgets.settings import caption, checkbox
 
 
 SHAPES = {
+    'transition': ('Doorway transition','#ffbe55'),
     "entrance": ("Entrance", "#58b3ff"),
     "presentation": ("ID presentation", "#5eeac0"),
     "door": ("Door", "#bea8ff"),

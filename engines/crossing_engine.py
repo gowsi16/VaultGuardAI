@@ -30,12 +30,14 @@ class _Track:
     extreme: float = 0.0
     crossed: bool = False
     confirmations: int = 0
+    transition_seen: bool = False
 
     def arm(self, zone, distance):
         self.source = zone
         self.extreme = distance
         self.confirmations = 0
         self.crossed = False
+        self.transition_seen = False
 
 
 class CrossingEngine:
@@ -46,6 +48,7 @@ class CrossingEngine:
         self.frames = settings["crossing_frames"]
         self.deadband = settings["hysteresis"]
         self.minimum = settings["min_movement"]
+        self.require_body=cfg.get('_phase2',False)
         (self.x, self.y), (x, y) = self.roi["line"]
         self.dx, self.dy = x - self.x, y - self.y
         self.length = hypot(self.dx, self.dy)
@@ -68,7 +71,7 @@ class CrossingEngine:
         return (0 <= u <= 1 and
                 not any(contains(area, (x, y)) for area in self.roi["ignored"]))
 
-    def _advance(self, track, point):
+    def _advance(self, track, point, body=None):
         before = self._distance(track.previous)
         distance = self._distance(point)
         if track.source:
@@ -77,6 +80,8 @@ class CrossingEngine:
             elif distance * track.extreme < 0 <= before * track.extreme:
                 track.crossed = self._inside_segment(track.previous, point, before, distance)
         track.previous = point
+        if track.source and self.roi.get('transition') and contains(self.roi['transition'], point):
+            track.transition_seen = True
 
         inside = contains(self.roi["inside"], point)
         outside = contains(self.roi["outside"], point)
@@ -105,6 +110,10 @@ class CrossingEngine:
             return None
         if abs(distance - track.extreme) < self.minimum:
             return None
+        if self.roi.get('transition') and not track.transition_seen:
+            return None
+        if self.require_body and body is not None and not contains(self.roi[zone],body):
+            return None
         track.arm(zone, distance)
         return "ENTRY" if inside != self.roi["reverse"] else "EXIT"
 
@@ -130,7 +139,8 @@ class CrossingEngine:
                 # A short missed detection preserves the origin but breaks the confirmation streak.
                 track.confirmations = 0
             track.seen = at
-            direction = self._advance(track, point)
+            body=((box[0]+box[2])/(2*shape[1]),(box[1]+.65*(box[3]-box[1]))/shape[0])
+            direction = self._advance(track, point,body)
             if direction:
                 events.append((raw, direction))
         self._last_frame = at
