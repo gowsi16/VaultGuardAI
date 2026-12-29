@@ -56,17 +56,20 @@ def test_authority_and_combined_counters(env):
 
 def test_branch_unknown_correction_and_persistence(env):
     m,at=env
+    assert m.snapshot(at)['branch_occupancy'] is None
     assert m.snapshot(at)['live_outside'] is None
     reconcile(m,'branch',5,'Opening count','operator',at)
     p=person(m,at)
     m.cross(p,'ENTRY',at)
-    assert m.snapshot(at)['live_outside']==4
+    assert m.snapshot(at)['branch_occupancy']==5
+    assert m.snapshot(at)['live_inside']==1
     reconcile(m,'vault',2,'Recorded supporting observation','operator',at)
     assert m.occupancy('vault')==2
     with m.db.connect() as conn:
         assert conn.execute('SELECT COUNT(*) FROM occupancy_events').fetchone()[0]==1
         assert conn.execute('SELECT COUNT(*) FROM phase2_manual_corrections').fetchone()[0]==2
-    assert m.snapshot(at)['live_outside']==3
+    assert m.snapshot(at)['live_inside']==2
+    assert m.snapshot(at)['branch_occupancy']==5
 
 
 def test_unresolved_exit_keeps_visit_open(env):
@@ -209,7 +212,7 @@ def test_three_camera_phase2_navigation(env,qt):
         assert window.stack.widget(8) is window.configuration
         assert window.enterprise.employees not in [window.stack.widget(i) for i in range(9)]
         window.live.update_state(m.snapshot(at))
-        assert window.live.metrics[0].value.text()=='Unknown'
+        assert window.live.metrics[0].value.text()=='Connecting'
     finally:window.close()
 
 

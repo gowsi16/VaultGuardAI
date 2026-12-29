@@ -1,6 +1,8 @@
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (QFileDialog, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
-                               QPushButton)
+                               QPushButton, QListWidget, QMessageBox)
+from pathlib import Path
+import shutil
 
 from ui.widgets.settings import (SettingsPage, caption, checkbox, choices, form,
                                  numeric, panel, values)
@@ -74,6 +76,31 @@ class ModelSettings(SettingsPage):
                                "rejects more blurred images.", True))
         body.addStretch()
         columns.addWidget(quality, 1)
+        cards, card_body = panel("Card Capture Settings")
+        card_cfg = cfg['card_capture']
+        self.card_fields = {
+            'mode': choices([('Contour candidates', 'contour'), ('Reference matching', 'reference')], card_cfg['mode']),
+            'minimum_size': numeric(card_cfg['minimum_size'], (24, 500), ' px'),
+            'aspect_tolerance': numeric(card_cfg['aspect_tolerance'], (0.1, 1.0)),
+            'sharpness_threshold': numeric(card_cfg['sharpness_threshold'], (0.0, 100000.0)),
+            'stability_seconds': numeric(card_cfg['stability_seconds'], (0.0, 30.0), ' s'),
+        }
+        card_form = form(card_body)
+        for title, key in [('Mode', 'mode'), ('Minimum candidate size', 'minimum_size'),
+                           ('Aspect tolerance', 'aspect_tolerance'), ('Minimum sharpness', 'sharpness_threshold'),
+                           ('Stability duration', 'stability_seconds')]:
+            card_form.addRow(title, self.card_fields[key])
+        card_body.addWidget(caption('Set the presentation region in Camera Configuration. Contours alone require review; reference matches support capture completion.', True))
+        self.references = QListWidget()
+        self.references.addItems(card_cfg['references'])
+        card_body.addWidget(self.references)
+        add_reference = QPushButton('Upload reference image')
+        add_reference.clicked.connect(self._add_reference)
+        card_body.addWidget(add_reference)
+        remove_reference = QPushButton('Remove selected reference')
+        remove_reference.clicked.connect(lambda: self.references.takeItem(self.references.currentRow()))
+        card_body.addWidget(remove_reference)
+        self.content.addWidget(cards)
         tracking, body = panel("ByteTrack")
         rows = form(body)
         rows.setVerticalSpacing(6)
@@ -112,3 +139,21 @@ class ModelSettings(SettingsPage):
     def collect(self, result):
         super().collect(result)
         result["models"] = {name: values(fields) for name, fields in self.models.items()}
+        result['card_capture'] = {**values(self.card_fields),
+                                  'references': [self.references.item(i).text() for i in range(self.references.count())]}
+
+    def _add_reference(self):
+        from uuid import uuid4
+        path, _ = QFileDialog.getOpenFileName(self, 'Choose card design image', '', 'Images (*.jpg *.jpeg *.png)')
+        if not path:
+            return
+        root = getattr(getattr(self.save, '__self__', None), 'root', Path.cwd())
+        target_dir = Path(root) / 'storage' / 'card_references'
+        target_dir.mkdir(parents=True, exist_ok=True)
+        destination = target_dir / (uuid4().hex + Path(path).suffix.lower())
+        try:
+            shutil.copyfile(path, destination)
+        except OSError:
+            QMessageBox.warning(self, 'Card reference', 'Could not copy the reference image.')
+            return
+        self.references.addItem(destination.relative_to(root).as_posix())

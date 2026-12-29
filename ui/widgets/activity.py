@@ -16,6 +16,8 @@ STATUS = {
     "PENDING": ("#647387", "#eff3f7"),
     "SKIPPED": ("#b5520d", "#fff0db"),
     "FAILED": ("#c33039", "#fee8e9"),
+    "INCOMPLETE": ("#b5520d", "#fff0db"),
+    "UNAVAILABLE": ("#647387", "#eff3f7"),
     "ALERT": ("#c33039", "#fee8e9"),
     "REVIEW REQUIRED": ("#8236b6", "#f4ebff"),
     "CANCELLED": ("#647387", "#eff3f7"),
@@ -106,7 +108,7 @@ class Timeline(QFrame):
         self.feed.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.feed.setStyleSheet("QListWidget { border:none; background:transparent; }")
         self.feed.itemDoubleClicked.connect(self._evidence)
-        self.feed.setMinimumHeight(64)
+        self.feed.setMinimumHeight(48)
         layout.addWidget(self.feed, 1)
         self.empty = QLabel("Session events will appear here")
         self.empty.setAlignment(Qt.AlignCenter)
@@ -122,7 +124,10 @@ class Timeline(QFrame):
     def _append(self, event):
         item = QListWidgetItem()
         item.setData(Qt.UserRole, event)
-        subtitle = [event["name"], event.get("remarks")]
+        subtitle = [event["name"],
+                    "Person: " + str(event["person"]) if event.get("person") else "",
+                    "Camera: " + str(event["camera"]) if event.get("camera") else "",
+                    event.get("remarks")]
         if event.get("evidence"):
             subtitle.append("Double-click for evidence")
         item.setToolTip("\n".join(filter(None, subtitle)))

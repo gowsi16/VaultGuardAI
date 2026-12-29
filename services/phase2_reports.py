@@ -17,7 +17,25 @@ def export(db,kind,reference,path):
     story=[Paragraph('VaultGuardAI',styles['Title']),Paragraph(escape(kind.title()+' report — '+reference),styles['Heading2']),
         Paragraph('Generated '+datetime.now().astimezone().isoformat(),styles['Normal']),Spacer(1,12)]
     with db.connect() as conn:
-        if kind=='combined':
+        if kind=='monitoring':
+            details=db.get_monitoring_session(reference)
+            if not details:raise ValueError('Monitoring session not found.')
+            session=details['session']
+            start,end=session['start'],session['end'] or datetime.now().astimezone().isoformat()
+            story.append(Paragraph(escape(
+                f"Session {session['id']} | Status: {session['status']} | "
+                f"Start: {datetime.fromisoformat(session['start']).astimezone().strftime('%Y-%m-%d %H:%M:%S %z')} | "
+                f"End: {datetime.fromisoformat(session['end']).astimezone().strftime('%Y-%m-%d %H:%M:%S %z') if session['end'] else 'Active'} | "
+                f"Entries: {session['entries']} | Exits: {session['exits']} | Peak occupancy: {session['peak_occupancy']}"
+            ), styles['Normal']))
+            visits=details['visits']
+            events=details['events']
+            violations=details['violations']
+            evidence=details['snapshots']
+            reads=[dict(r) for r in conn.execute('SELECT * FROM rfid_reads WHERE time>=? AND time<=? ORDER BY time',(start,end))]
+            videos=[dict(r) for r in conn.execute('SELECT * FROM recordings WHERE start<=? AND (end IS NULL OR end>=?)',(end,start))]
+            health=[dict(r) for r in conn.execute('SELECT * FROM phase2_health_events WHERE time>=? AND time<=? ORDER BY time',(start,end))]
+        elif kind=='combined':
             session=conn.execute('SELECT * FROM combined_sessions WHERE id=?',(reference,)).fetchone()
             if not session:raise ValueError('Combined session not found.')
             visits=[dict(r) for r in conn.execute('SELECT v.* FROM visits v JOIN visit_sessions s ON s.visit_id=v.id WHERE s.session_id=?',(reference,))]
@@ -35,12 +53,13 @@ def export(db,kind,reference,path):
             else:until=date+timedelta(days=1)
             start,end=date.date().isoformat(),until.date().isoformat()
             visits=[dict(r) for r in conn.execute('SELECT * FROM visits WHERE entry>=? AND entry<?',(start,end))]
-        events=[dict(r) for r in conn.execute('SELECT time,camera_id,journey_id,event,payload FROM tracking_events WHERE time>=? AND time<=? ORDER BY time',(start,end))]
-        reads=[dict(r) for r in conn.execute('SELECT * FROM rfid_reads WHERE time>=? AND time<=? ORDER BY time',(start,end))]
-        violations=[dict(r) for r in conn.execute('SELECT * FROM violations WHERE time>=? AND time<=? ORDER BY time',(start,end))]
-        evidence=[dict(r) for r in conn.execute('SELECT e.*,s.camera_id,s.score FROM evidence_records e LEFT JOIN evidence_samples s ON s.evidence_id=e.id WHERE e.time>=? AND e.time<=? ORDER BY s.score DESC,e.time',(start,end))]
-        videos=[dict(r) for r in conn.execute('SELECT * FROM recordings WHERE start<=? AND (end IS NULL OR end>=?)',(end,start))]
-        health=[dict(r) for r in conn.execute('SELECT * FROM phase2_health_events WHERE time>=? AND time<=? ORDER BY time',(start,end))]
+        if kind!='monitoring':
+            events=[dict(r) for r in conn.execute('SELECT time,camera_id,journey_id,event,payload FROM tracking_events WHERE time>=? AND time<=? ORDER BY time',(start,end))]
+            reads=[dict(r) for r in conn.execute('SELECT * FROM rfid_reads WHERE time>=? AND time<=? ORDER BY time',(start,end))]
+            violations=[dict(r) for r in conn.execute('SELECT * FROM violations WHERE time>=? AND time<=? ORDER BY time',(start,end))]
+            evidence=[dict(r) for r in conn.execute('SELECT e.*,s.camera_id,s.score FROM evidence_records e LEFT JOIN evidence_samples s ON s.evidence_id=e.id WHERE e.time>=? AND e.time<=? ORDER BY s.score DESC,e.time',(start,end))]
+            videos=[dict(r) for r in conn.execute('SELECT * FROM recordings WHERE start<=? AND (end IS NULL OR end>=?)',(end,start))]
+            health=[dict(r) for r in conn.execute('SELECT * FROM phase2_health_events WHERE time>=? AND time<=? ORDER BY time',(start,end))]
         zones=[dict(r) for r in conn.execute('SELECT id,name,config FROM zones')]
     # Scope person-specific reports to their recorded associations, retaining unresolved exits.
     if kind=='visit':
@@ -84,7 +103,9 @@ def export(db,kind,reference,path):
     finally:Path(temp).unlink(missing_ok=True)
     if kind=='combined':
         with db.connect() as conn:conn.execute('UPDATE combined_sessions SET report=? WHERE id=?',(str(target),reference))
-    db.audit('PHASE2_REPORT_EXPORTED',kind+':'+reference)
+    elif kind=='monitoring':
+        db.mark_monitoring_report(reference, target)
+    db.audit('REPORT_EXPORTED',kind+':'+reference)
     return str(target)
 
 
@@ -93,7 +114,9 @@ def automatic(db):
     settings=load(db)['reports']
     with db.connect() as conn:
         completed=[r[0] for r in conn.execute("SELECT id FROM combined_sessions WHERE end IS NOT NULL AND report IS NULL LIMIT 5")]
+        mon_completed=[r[0] for r in conn.execute("SELECT id FROM monitoring_sessions WHERE end IS NOT NULL AND report IS NULL LIMIT 5")]
     for sid in completed:export(db,'combined',sid,db.directory/'reports'/(sid+'.pdf'))
+    for sid in mon_completed:export(db,'monitoring',sid,db.directory/'reports'/(sid+'.pdf'))
     from services.retention import cleanup
     cleanup(db)
     now=datetime.now().astimezone()

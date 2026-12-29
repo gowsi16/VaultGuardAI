@@ -75,6 +75,22 @@ def test_normalize_and_parse_ip_camera_url(monkeypatch):
     assert camera_url({"type": "ip", "url": "${IP_CAM_TEST}"}) == expected
 
 
+def test_removed_cameras_stay_deleted_across_reload(tmp_path):
+    cfg = load_config(tmp_path)
+    for name in ("branch", "vault"):
+        cfg["cameras"].pop(name)
+        cfg["roi"].pop(name)
+    save_config(tmp_path, cfg)
+    reloaded = load_config(tmp_path)
+    assert set(reloaded["cameras"]) == {"entrance"}
+    assert set(reloaded["roi"]) == {"entrance"}
+
+    cfg["cameras"].pop("entrance")
+    cfg["roi"].pop("entrance")
+    with pytest.raises(ValueError, match="one and six"):
+        save_config(tmp_path, cfg)
+
+
 @pytest.mark.parametrize("section,key,value", [
     ("system", "inference_fps", 0),
     ("system", "video_mode", True),

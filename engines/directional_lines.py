@@ -3,9 +3,10 @@ from math import hypot
 
 
 class DirectionalLines:
-    def __init__(self, regions, loss=2, deadband=.02, confirmations=2):
+    def __init__(self, regions, loss=2, deadband=.02, confirmations=2, reverse=False):
         self.regions = [r for r in regions if r['kind'] in ('entry_line', 'exit_line')]
         self.loss, self.deadband, self.confirmations = loss, deadband, confirmations
+        self.reverse = bool(reverse)
         self.tracks = {}
 
     def reset(self):
@@ -22,6 +23,8 @@ class DirectionalLines:
             for raw, box in tracks.items():
                 point = ((box[0]+box[2])/(2*shape[1]), box[3]/shape[0])
                 distance = ((point[1]-y)*dx-(point[0]-x)*dy)/length
+                if self.reverse:
+                    distance = -distance
                 key = (region['id'], raw)
                 old = self.tracks.get(key)
                 if not old:

@@ -1,0 +1,6 @@
+mode: contour
+minimum_size: 48
+aspect_tolerance: 0.55
+sharpness_threshold: 35.0
+stability_seconds: 0.4
+references: []

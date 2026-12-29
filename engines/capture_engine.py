@@ -2,6 +2,7 @@
 from datetime import datetime
 from math import isfinite
 
+from config import default_config
 from engines.entrance_engine import center, contains
 from engines.quality_engine import QualityEngine
 
@@ -26,7 +27,7 @@ def _accepted(detections, threshold):
 
 class CaptureEngine:
     def __init__(self, cfg):
-        self.roi = cfg["roi"]["entrance"]
+        self.roi = cfg["roi"].get("entrance") or default_config()["roi"]["entrance"]
         self.quality = {kind: QualityEngine(cfg, kind) for kind in ("card", "face")}
         self.reset()
 

@@ -1,4 +1,5 @@
 """Factory YAML files and an atomic, local-only snapshot of operator settings."""
+from copy import deepcopy
 import math
 import os
 from pathlib import Path
@@ -9,7 +10,8 @@ from urllib.parse import quote, unquote, urlsplit, urlunsplit
 import yaml
 
 
-SECTIONS = {"system": "default", "cameras": "cameras", "models": "models", "roi": "roi"}
+SECTIONS = {"system": "default", "cameras": "cameras", "models": "models", "roi": "roi",
+            "card_capture": "card_capture"}
 CAMERA_TYPES = ("usb", "rtsp", "ip", "file", "disabled")
 RESOLUTIONS = ([1280, 720], [1920, 1080], [2560, 1440], [3840, 2160])
 SYSTEM_LIMITS = {
@@ -84,7 +86,17 @@ def load_config(root: Path):
                 _merge(cfg[section], _read(path), section in ('cameras', 'roi'))
     snapshot = Path(root) / "storage" / "settings.yaml"
     if snapshot.exists():
-        _merge(cfg, _read(snapshot))
+        saved = _read(snapshot)
+        if isinstance(saved.get("cameras"), dict) and isinstance(saved.get("roi"), dict):
+            base_cam = deepcopy(default_config()["cameras"]["entrance"])
+            cfg["cameras"] = {
+                name: {**deepcopy(base_cam), **cam} if isinstance(cam, dict) else cam
+                for name, cam in saved["cameras"].items()
+            }
+            cfg["roi"] = deepcopy(saved["roi"])
+            saved = {k: v for k, v in saved.items() if k not in ("cameras", "roi")}
+        if saved:
+            _merge(cfg, saved)
     validate_config(cfg)
     return cfg
 
@@ -264,9 +276,9 @@ def _points(name, points):
             _range(name, coord, 0.0, 1.0)
     if len(set(map(tuple, points))) < len(points):
         raise ValueError(f"Duplicate points in {name}.")
-    if name == "line":
+    if name in ("line", "entry_line", "exit_line", "direction"):
         if len(points) != 2 or math.dist(*points) < 0.01:
-            raise ValueError("Draw the crossing line with two distinct endpoints.")
+            raise ValueError(f"Draw the {name.replace('_', ' ')} with two distinct endpoints.")
     else:
         area = sum(x * v - y * u for (x, y), (u, v) in zip(points, points[1:] + points[:1]))
         if abs(area) < 0.0001:
@@ -297,6 +309,20 @@ def _validate_config(cfg):
         raise ValueError('Unexpected or missing configuration sections.')
     _check_structure(reference['system'], cfg['system'])
     _check_structure(reference['models'], cfg['models'])
+    card = cfg['card_capture']
+    if set(card) != set(reference['card_capture']) or card['mode'] not in ('contour', 'reference'):
+        raise ValueError('Invalid card capture settings.')
+    _range('Minimum card size', card['minimum_size'], 24, 500)
+    _range('Card aspect tolerance', card['aspect_tolerance'], 0.1, 1.0)
+    _range('Card sharpness', card['sharpness_threshold'], 0.0, 100000.0)
+    _range('Card stability', card['stability_seconds'], 0.0, 30.0)
+    if not isinstance(card['references'], list) or len(card['references']) > 20:
+        raise ValueError('Configure at most 20 card references.')
+    for reference_path in card['references']:
+        _text('Card reference', reference_path, 300, required=True)
+        path = Path(reference_path)
+        if path.is_absolute() or '..' in path.parts or path.suffix.lower() not in ('.jpg', '.jpeg', '.png'):
+            raise ValueError('Card references must be local images in the application directory.')
     if set(cfg['cameras']) != set(cfg['roi']):
         raise ValueError('Every camera requires its own regions.')
     if not 1 <= len(cfg['cameras']) <= 6:
@@ -324,9 +350,6 @@ def _validate_config(cfg):
         if camera.get('zone_id'):
             _text('Zone ID', camera['zone_id'], 100)
     system = cfg["system"]
-    for name in ("entrance", "vault"):
-        if name not in cfg["cameras"] or name not in cfg["roi"]:
-            raise ValueError(f"Missing camera or ROI configuration for {name}.")
     if set(cfg["models"]) != {"person", "face", "id_card", "door"}:
         raise ValueError("Missing or unexpected AI model configuration.")
     for key in ("branch", "device_id"):

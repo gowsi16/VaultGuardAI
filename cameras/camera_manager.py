@@ -20,6 +20,7 @@ class CameraManager(QObject):
         self.workers = []
         self.worker_lock = Lock()
         self.stopping = Event()
+        self.terminated = Event()
         self.consumed = Event()
         self.lock = Lock()
         self.frames = {}
@@ -56,6 +57,10 @@ class CameraManager(QObject):
                     worker = CameraWorker(self, name, camera)
                     self.workers.append(worker)
                     worker.start()
+
+    def shutdown(self):
+        self.terminated.set()
+        self.stop()
 
     def stop(self):
         self.stopping.set()
@@ -116,8 +121,9 @@ class CameraManager(QObject):
     def reconnect(self, name, camera_cfg=None, allow_direct_url=False):
         if self.synchronized:
             raise ValueError('Restart monitoring to restart synchronized playback.')
-        if self.stopping.is_set():
+        if self.terminated.is_set():
             return
+        self.stopping.clear()
         if camera_cfg is not None:
             with self.lock:
                 self.cameras[name] = deepcopy(camera_cfg)
@@ -127,7 +133,7 @@ class CameraManager(QObject):
         if name not in self.cameras:
             return
         self._stop_worker(name)
-        if self.stopping.is_set():
+        if self.terminated.is_set() or self.stopping.is_set():
             return
         camera = deepcopy(self.cameras[name])
         if camera['type'] == 'disabled':
@@ -136,7 +142,7 @@ class CameraManager(QObject):
         self.connection(name, 'Connecting', 'Operator requested connection')
         worker = CameraWorker(self, name, camera, allow_direct_url=allow_direct_url)
         with self.worker_lock:
-            if self.stopping.is_set():
+            if self.terminated.is_set() or self.stopping.is_set():
                 return
             self.workers.append(worker)
             worker.start()

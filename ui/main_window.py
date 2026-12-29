@@ -14,7 +14,7 @@ from config import save_config, validate_config
 from ui.alerts_page import AlertsPage
 from ui.camera_settings import CameraSettings
 from ui.dashboard import Dashboard
-from ui.history_page import HistoryPage
+from ui.history_page import HistoryPage, MonitoringHistoryPage
 from ui.icons import icon
 from ui.model_settings import ModelSettings
 from ui.system_settings import SystemSettings
@@ -49,7 +49,7 @@ def about():
     content.setSpacing(15)
     content.addWidget(symbol("shield", 58, "#2563eb"))
     content.addWidget(QLabel("VaultGuardAI", objectName="title"))
-    content.addWidget(label("Vault Monitoring System   /   Phase 1   •   V1.0", "font-size:18px"))
+    content.addWidget(label("Vault Monitoring System", "font-size:18px"))
     for paragraph in (
         "Entrance monitoring records ID card and face images. Camera tracks are temporary "
         "and independent. The system compares counts and does not verify identity.",
@@ -114,10 +114,12 @@ class MainWindow(QMainWindow):
         for section,title in [('recording','Recording Configuration'),('storage','Storage Configuration'),('reports','Report Configuration')]:
             self.configuration.addTab(OperationalSettings(db,section),title)
         self.sessions_page = QTabWidget()
-        self.sessions_page.addTab(self.history, 'Legacy sessions')
-        self.sessions_page.addTab(self.enterprise.visits, 'Individual visits')
+        self.monitoring_history = MonitoringHistoryPage(db, self.open_evidence, self.export_monitoring_pdf)
+        self.sessions_page.addTab(self.monitoring_history, 'Session History')
         self.combined = AuditPage(self.enterprise.store, 'combined_sessions', self.open_evidence)
-        self.sessions_page.insertTab(0, self.combined, 'Combined sessions')
+        self.sessions_page.addTab(self.combined, 'Combined sessions')
+        self.sessions_page.addTab(self.enterprise.visits, 'Individual visits')
+        self.sessions_page.addTab(self.history, 'Legacy sessions')
         self.sessions_page.setCurrentIndex(0)
         from ui.reports_page import ReportsPage
         self.reports_page=ReportsPage()
@@ -169,7 +171,7 @@ class MainWindow(QMainWindow):
             btn.clicked.connect(lambda checked, index=i: self.navigate(index))
             side.addWidget(btn)
             self.buttons.append(btn)
-        side.addWidget(label("   PHASE 2     /     V2.0", "color:#91a9ca;font-size:11px;padding-top:8px;"))
+        side.addStretch()
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFixedWidth(240)
@@ -201,10 +203,6 @@ class MainWindow(QMainWindow):
             row.addWidget(label("VIDEO TEST", "font-size:11px;color:#995600;font-weight:700;"))
         self.health = QLabel()
         row.addWidget(self.health, 0, Qt.AlignVCenter)
-        self.indicators = {}
-        for name in self.cfg["cameras"]:
-            self.indicators[name] = QLabel()
-            row.addWidget(self.indicators[name])
         self.clock = label("", "font-size:12px;font-weight:600;color:#b0c2da;")
         self.clock.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         row.addWidget(self.clock)
@@ -227,6 +225,9 @@ class MainWindow(QMainWindow):
     def save(self, new_cfg):
         try:
             validate_config(new_cfg)
+            removed = set(self.cfg.get('cameras', {})) - set(new_cfg.get('cameras', {}))
+            if removed:
+                self.enterprise.store.remove_cameras(removed)
             zone_assignments = {
                 name: cam['zone_id']
                 for name, cam in new_cfg.get('cameras', {}).items()
@@ -236,6 +237,12 @@ class MainWindow(QMainWindow):
                 enabled_map = {name: cam.get('type') != 'disabled' for name, cam in new_cfg['cameras'].items()}
                 self.enterprise.store.assign_camera_zones(zone_assignments, enabled_map)
             save_config(self.root, deepcopy(new_cfg))
+            if removed:
+                from services.credentials import CredentialStore
+                creds = CredentialStore()
+                for cam in removed:
+                    creds.delete(cam)
+                    creds.delete(f"{cam}_substream")
             self.db.save_settings(new_cfg)
             self.db.audit("SETTINGS_SAVED")
         except (ValueError, OSError) as exc:
@@ -244,6 +251,7 @@ class MainWindow(QMainWindow):
         self.cfg.update(deepcopy(new_cfg))
         for page in self.enterprise.config_pages:
             page.refresh()
+        self.enterprise.regions.changed.emit()
         if QMessageBox.question(self, "Settings saved",
                                 "Apply settings by restarting monitoring now? An interruption during "
                                 "a session will be recorded for review.") == QMessageBox.Yes:
@@ -277,6 +285,18 @@ class MainWindow(QMainWindow):
     def export_pdf(self, sid):
         self._export("pdf", sid, sid)
 
+    def export_monitoring_pdf(self, sid):
+        path, _ = QFileDialog.getSaveFileName(self, "Export Monitoring Session PDF",
+                                              f"{sid}.pdf", "PDF (*.pdf)")
+        if path:
+            self.reports_page.requested.emit("monitoring", sid, path)
+
+    def refresh_sessions(self):
+        self.monitoring_history.refresh()
+        self.combined.refresh()
+        self.enterprise.visits.refresh()
+        self.history.refresh()
+
     def export_csv(self, rows):
         self._export("csv", rows, "session-history")
 
@@ -293,12 +313,6 @@ class MainWindow(QMainWindow):
             self.live.set_camera(name, status, details)
         if name in self.camera_page.cameras:
             self.camera_page.set_camera(name, status, details)
-        if name in self.indicators:
-            indicator = self.indicators[name]
-            indicator.setText(name + '  ' + status)
-            color = "#05845f" if status == "Live" else "#9a5808"
-            indicator.setStyleSheet(f"color:{color};font-size:11px;font-weight:600;")
-            indicator.setToolTip(details)
         self.update_health()
 
     def set_model(self, name, status):
@@ -309,7 +323,7 @@ class MainWindow(QMainWindow):
     def update_health(self):
         problems = [name.replace("_", " ").title() + " model • " + status
                     for name, status in self.model_states.items()
-                    if status != "Loaded" and (name != "door" or status != "Disabled")]
+                    if status not in ("Loaded", "OpenCV candidates") and (name != "door" or status != "Disabled")]
         if self.system_fault:
             problems.append(self.system_fault)
         if any(state != "Live" for state in self.camera_states.values()):
@@ -336,5 +350,5 @@ class MainWindow(QMainWindow):
     def set_frame(self, name, frame, overlays):
         if self.camera_page.isVisible():
             self.camera_page.set_frame(name, frame)
-        elif name in self.live.cameras:
+        if name in self.live.cameras:
             self.live.set_frame(name, frame, overlays)

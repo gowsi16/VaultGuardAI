@@ -65,7 +65,7 @@ def validate_phase2_config(config: dict[str, Any]) -> None:
     zones = config.get('zones', [])
     cameras = config.get('cameras', [])
     if len(zones) > 6 or len(cameras) > 6:
-        raise ValueError('Phase 2 supports at most six zones and six cameras.')
+        raise ValueError('At most six zones and six cameras are supported.')
     active = [z['camera_id'] for z in zones if z.get('enabled', True)]
     if len(active) != len(set(active)):
         raise ValueError('Each active camera may belong to only one zone.')

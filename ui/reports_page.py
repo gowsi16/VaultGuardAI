@@ -10,7 +10,7 @@ class ReportsPage(QWidget):
         layout=QVBoxLayout(self)
         layout.addWidget(QLabel('PDF audit reports',objectName='title'))
         form=QFormLayout();layout.addLayout(form)
-        self.kind=QComboBox();self.kind.addItems(['combined','visit','daily','weekly','monthly','rfid','violations','health'])
+        self.kind=QComboBox();self.kind.addItems(['monitoring','combined','visit','daily','weekly','monthly','rfid','violations','health'])
         self.reference=QLineEdit(date.today().isoformat())
         form.addRow('Report',self.kind);form.addRow('Session / visit ID or starting date (YYYY-MM-DD)',self.reference)
         button=QPushButton('Generate PDF');button.clicked.connect(self.generate);layout.addWidget(button)

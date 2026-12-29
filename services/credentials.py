@@ -63,3 +63,13 @@ class CredentialStore:
                                 text=True, capture_output=True, timeout=15)
         if result.returncode or not result.stdout.strip(): raise OSError('Camera credential unavailable.')
         return result.stdout.rstrip('\n')
+
+    def delete(self, reference):
+        reference = _name(reference)
+        if os.name == 'nt':
+            (self.root / (reference + '.dpapi')).unlink(missing_ok=True)
+            return
+        command = shutil.which('secret-tool')
+        if command:
+            subprocess.run([command, 'clear', 'application', 'VaultGuardAI', 'camera', reference],
+                           text=True, capture_output=True, timeout=15)

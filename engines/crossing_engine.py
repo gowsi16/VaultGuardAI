@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from math import hypot, isfinite
 
+from config import default_config
 from engines.entrance_engine import contains, iou
 
 
@@ -42,7 +43,8 @@ class _Track:
 
 class CrossingEngine:
     def __init__(self, cfg):
-        self.roi = cfg["roi"]["vault"]
+        roi = cfg["roi"].get("vault")
+        self.roi = roi if (isinstance(roi, dict) and "line" in roi) else default_config()["roi"]["vault"]
         settings = cfg["system"]
         self.loss = settings["track_loss_seconds"]
         self.frames = settings["crossing_frames"]

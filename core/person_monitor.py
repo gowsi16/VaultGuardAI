@@ -35,6 +35,15 @@ class PersonMonitor:
         self.startup_checked = set()
         self.system_context={}
         self.next_storage_check=0
+        self.monitoring_session_id=None
+        self.monitoring_start=None
+        self.monitoring_stopped=False
+        self.session_entries=0
+        self.session_exits=0
+        self.session_violations=0
+        self.session_events=[]
+        self.session_evidence=[]
+        self.camera_obs={}
         self.reload()
         with db.connect() as conn:
             active = conn.execute('SELECT DISTINCT journey_id FROM visits WHERE exit IS NULL').fetchall()
@@ -65,6 +74,10 @@ class PersonMonitor:
                 if region['camera_id'] == camera and region['kind'] in ('outside', 'inside', 'transition', 'line'):
                     roi[region['kind']] = region['points']
             lines = [r for r in self.regions if r['camera_id'] == camera and r['kind'] in ('entry_line', 'exit_line')]
+            for kind in ('entry_line', 'exit_line'):
+                pts = self.cfg['roi'].get(camera, {}).get(kind)
+                if pts and len(pts) == 2 and not any(r['kind'] == kind for r in lines):
+                    lines.append(dict(id=f'{camera}-{kind}', camera_id=camera, kind=kind, points=pts))
             signature = self.store.json(dict(roi=roi, lines=lines, vault=self.zones.get(zone, {}).get('vault')))
             if self.crossing_config.get(camera) == signature:
                 continue
@@ -72,18 +85,108 @@ class PersonMonitor:
             self.crossings.pop(camera, None)
             role = self.zones.get(zone, {}).get('zone_type')
             can_count = role in ('vault_entrance', 'branch_entrance') if self.phase2 else self.zones.get(zone, {}).get('vault')
-            if 'line' in roi and 'outside' in roi and 'inside' in roi and can_count:
+            if lines and (can_count or not self.phase2):
+                self.crossings[camera] = DirectionalLines(lines, self.cfg['system']['track_loss_seconds'],
+                    self.cfg['system']['hysteresis'], self.cfg['system']['crossing_frames'],
+                    reverse=bool(roi.get('reverse', False)))
+            elif 'line' in roi and 'outside' in roi and 'inside' in roi and can_count:
                 config = deepcopy(self.cfg)
                 config['roi']['vault'] = roi
                 self.crossings[camera] = CrossingEngine(config)
-            if lines and not self.phase2:
-                self.crossings[camera] = DirectionalLines(lines, self.cfg['system']['track_loss_seconds'],
-                    self.cfg['system']['hysteresis'], self.cfg['system']['crossing_frames'])
+
+    def _roi_polygon(self, camera, kind):
+        region = next((r['points'] for r in self.regions if r['camera_id'] == camera and r['kind'] == kind), None)
+        if region and len(region) >= 3:
+            return region
+        pts = self.cfg['roi'].get(camera, {}).get(kind)
+        return pts if pts and len(pts) >= 3 else None
+
+    def _is_excluded(self, camera, point):
+        for r in self.regions:
+            if r['camera_id'] == camera and r['kind'] in ('exclusion', 'ignored') and len(r['points']) >= 3 and contains(r['points'], point):
+                return True
+        return any(len(poly) >= 3 and contains(poly, point) for poly in self.cfg['roi'].get(camera, {}).get('ignored', []))
+
+    def _pick_source(self, explicit_cams, fallback_cams):
+        candidates = [c for c in (explicit_cams or fallback_cams)
+                      if self.cfg['cameras'].get(c, {}).get('type') != 'disabled']
+        if not candidates:
+            candidates = explicit_cams or fallback_cams
+        return candidates[:1] if candidates else []
+
+    def _outside_sources(self):
+        explicit = [c for c in self.cameras if self._roi_polygon(c, 'outside') is not None]
+        explicit.sort(key=lambda c: {'vault_entrance': 0, 'vault_inside': 1}.get(self.zones.get(self.cameras[c], {}).get('zone_type'), 2))
+        fallback = [c for c, z in self.cameras.items() if self.zones.get(z, {}).get('zone_type') == 'vault_entrance']
+        if not fallback and 'entrance' in self.cameras:
+            fallback = ['entrance']
+        return self._pick_source(explicit, fallback)
+
+    def _inside_sources(self):
+        explicit = [c for c in self.cameras if self._roi_polygon(c, 'inside') is not None]
+        explicit.sort(key=lambda c: 0 if self.zones.get(self.cameras[c], {}).get('zone_type') == 'vault_inside' else 1)
+        fallback = [c for c, z in self.cameras.items() if self.zones.get(z, {}).get('zone_type') == 'vault_inside']
+        if not fallback and 'vault' in self.cameras:
+            fallback = ['vault']
+        return self._pick_source(explicit, fallback)
+
+    def start_monitoring_session(self, at=None):
+        at = (at or datetime.now().astimezone()).astimezone()
+        if self.monitoring_session_id:
+            return self.monitoring_session_id
+        self.monitoring_stopped = False
+        self.session_entries = 0
+        self.session_exits = 0
+        self.session_violations = 0
+        self.session_events = []
+        self.session_evidence = []
+        self.tracks.clear()
+        self.camera_obs.clear()
+        self.observed_counts.clear()
+        self.startup_checked.clear()
+        for crossing in self.crossings.values():
+            crossing.reset()
+        vault_zones = [z for z, v in self.zones.items() if v.get('zone_type') == 'vault_inside' or v.get('vault')]
+        inside = max(0, sum(self.occupancy(z) for z in vault_zones))
+        sid = self.db.next_monitoring_id(at)
+        self.db.start_monitoring_session(sid, at, inside)
+        self.monitoring_session_id = sid
+        self.monitoring_start = at
+        with self.db.connect() as conn:
+            self._event(conn, None, '', '', at, 'monitoring_started', dict(session_id=sid, preserved_occupancy=inside))
+        return sid
+
+    def stop_monitoring_session(self, at=None):
+        at = (at or datetime.now().astimezone()).astimezone()
+        self.flush_evidence(wait=True)
+        sid = self.monitoring_session_id
+        if not sid:
+            return None
+        vault_zones = [z for z, v in self.zones.items() if v.get('zone_type') == 'vault_inside' or v.get('vault')]
+        inside = max(0, sum(self.occupancy(z) for z in vault_zones))
+        status = 'INTERRUPTED' if inside > 0 else 'COMPLETED'
+        with self.db.connect() as conn:
+            self._event(conn, None, '', '', at, 'monitoring_stopped', dict(session_id=sid, occupancy=inside))
+            conn.execute("UPDATE combined_sessions SET status='INTERRUPTED' WHERE end IS NULL")
+            conn.execute('UPDATE occupancy_baselines SET known=0')
+        self.db.end_monitoring_session(sid, at, status)
+        self.monitoring_session_id = None
+        self.monitoring_start = None
+        self.monitoring_stopped = True
+        self.tracks.clear()
+        self.camera_obs.clear()
+        return sid
 
     def _event(self, conn, journey, camera, track, at, event, payload):
         event_id=self.store.uid()
         conn.execute('INSERT INTO tracking_events VALUES (?,?,?,?,?,?,?)',
                      (event_id, journey, camera, str(track), at.isoformat(), event, self.store.json(payload)))
+        if self.monitoring_session_id:
+            conn.execute('INSERT OR IGNORE INTO monitoring_session_links VALUES (?,?,?)',
+                         (self.monitoring_session_id, 'event', event_id))
+            self.session_events.append(dict(id=event_id, journey_id=journey, camera_id=camera,
+                                            local_id=str(track), time=at.isoformat(), event=event,
+                                            payload=self.store.json(payload)))
         return event_id
 
     def system_condition(self,zone,camera,context,at,event='tick'):
@@ -133,8 +236,15 @@ class PersonMonitor:
             self.review(person['id'], 'evidence_write_failed', at)
             return
         with self.db.connect() as conn:
+            eid = self.store.uid()
             conn.execute('INSERT INTO evidence_records VALUES (?,?,?,?,?,?,1)',
-                         (self.store.uid(), person['id'], visit, at.isoformat(), kind, str(path)))
+                         (eid, person['id'], visit, at.isoformat(), kind, str(path)))
+            if self.monitoring_session_id:
+                conn.execute('INSERT OR IGNORE INTO monitoring_session_links VALUES (?,?,?)',
+                             (self.monitoring_session_id, 'evidence', eid))
+                self.session_evidence.append(dict(id=eid, journey_id=person['id'], visit_id=visit,
+                                                  time=at.isoformat(), kind=kind, path=str(path),
+                                                  camera_id=person.get('camera', '')))
         person['captured'].add(kind)
         return str(path)
 
@@ -148,6 +258,12 @@ class PersonMonitor:
                 with self.db.connect() as conn:
                     conn.execute('INSERT INTO evidence_records VALUES (?,?,?,?,?,?,1)',
                         (item['id'],item['person']['id'],item['visit'],item['at'].isoformat(),item['kind'],str(path)))
+                    if self.monitoring_session_id:
+                        conn.execute('INSERT OR IGNORE INTO monitoring_session_links VALUES (?,?,?)',
+                                     (self.monitoring_session_id, 'evidence', item['id']))
+                        self.session_evidence.append(dict(id=item['id'], journey_id=item['person']['id'], visit_id=item['visit'],
+                                                          time=item['at'].isoformat(), kind=item['kind'], path=str(path),
+                                                          camera_id=item['person'].get('camera', '')))
                     sample = item['sample']
                     if sample:
                         conn.execute('INSERT INTO evidence_samples VALUES (?,?,?,?,?)',
@@ -170,21 +286,41 @@ class PersonMonitor:
     def observe(self, batch):
         for camera, obs in batch.items():
             zone = self.cameras.get(camera)
+            if not obs.valid:
+                self.camera_obs[camera] = dict(valid=False, time=obs.time, outside_tracks=set(), inside_tracks=set())
             if zone and self.phase2 and not obs.valid:
                 self.system_condition(zone,camera,dict(inference_failure=True),obs.time)
             if not zone or not self.zones[zone]['enabled'] or not obs.valid:
                 continue
             self.frames[camera] = (obs.time, obs.frame)
-            self.observed_counts[zone] = len(obs.tracks)
+            outside_poly = self._roi_polygon(camera, 'outside')
+            if outside_poly is None and self.zones[zone].get('zone_type') == 'vault_entrance':
+                outside_poly = self._roi_polygon(camera, 'entrance') or self._roi_polygon(camera, 'detection')
+            inside_poly = self._roi_polygon(camera, 'inside')
+            outside_tracks = set()
+            inside_tracks = set()
+            for raw, box in obs.tracks.items():
+                pt = center(box, obs.frame.shape)
+                if self._is_excluded(camera, pt):
+                    continue
+                in_inside = inside_poly is not None and contains(inside_poly, pt)
+                if in_inside:
+                    inside_tracks.add(str(raw))
+                elif self.zones[zone].get('zone_type') == 'vault_inside' and inside_poly is None and outside_poly is None:
+                    inside_tracks.add(str(raw))
+                if outside_poly is not None and contains(outside_poly, pt) and not in_inside:
+                    outside_tracks.add(str(raw))
+            self.camera_obs[camera] = dict(valid=True, time=obs.time, outside_tracks=outside_tracks, inside_tracks=inside_tracks)
+            self.observed_counts[zone] = len(inside_tracks) if self.zones[zone].get('zone_type') == 'vault_inside' else len(obs.tracks)
             if self.phase2 and self.zones[zone].get('zone_type')=='vault_inside' and zone not in self.startup_checked:
                 self.startup_checked.add(zone)
-                if obs.tracks and self.occupancy(zone)==0:
+                if inside_tracks and self.occupancy(zone)==0:
                     from services.phase2 import reconcile
-                    reconcile(self,zone,len(obs.tracks),'Observed startup baseline; entry times unknown','system',obs.time)
+                    reconcile(self,zone,len(inside_tracks),'Observed startup baseline; entry times unknown','system',obs.time)
                     with self.db.connect() as conn:
                         conn.execute('INSERT INTO combined_sessions(id,zone_id,start,peak,status) VALUES (?,?,?,?,?)',
-                            ('OBS-'+self.store.uid(),zone,obs.time.isoformat(),len(obs.tracks),'OBSERVED_BASELINE'))
-                        self._event(conn,None,camera,'',obs.time,'occupied_during_startup',dict(count=len(obs.tracks),entry_time=None))
+                            ('OBS-'+self.store.uid(),zone,obs.time.isoformat(),len(inside_tracks),'OBSERVED_BASELINE'))
+                        self._event(conn,None,camera,'',obs.time,'occupied_during_startup',dict(count=len(inside_tracks),entry_time=None))
                     self.system_condition(zone,camera,dict(startup_occupied=True),obs.time)
             clip = self.clips.setdefault(camera, deque(maxlen=20))
             if not clip or (obs.time-clip[-1][0]).total_seconds() >= .2:
@@ -244,12 +380,24 @@ class PersonMonitor:
                     p[kind + '_visible'] = bool(candidates) if getattr(obs, kind + '_available', False) else None
                     if candidates and self.phase2:
                         from engines.quality_engine import SampleCollector
-                        collector = p.setdefault('samples',{}).setdefault(kind,SampleCollector(self.cfg,kind))
+                        detail = next((item for item in obs.candidates if item['box'] == candidates[0]), None) if kind == 'card' else None
+                        evidence_kind = ('card' if detail and detail.get('reference') else 'card_candidate') if detail else kind
+                        collector = p.setdefault('samples',{}).setdefault(evidence_kind,SampleCollector(self.cfg,kind))
+                        if kind == 'card' and not self.cfg['models']['id_card']['enabled']:
+                            collector.quality.model = {**collector.quality.model, 'enabled': True}
+                        if kind == 'card':
+                            collector.quality.system = {**collector.quality.system,
+                                'stable_seconds': self.cfg.get('card_capture', {}).get('stability_seconds', .4)}
                         sample = collector.observe(obs.time,obs.frame,candidates[0])
                         if sample:
-                            self._capture(p,kind,sample['image'],sample['time'],sample=sample)
+                            if detail:
+                                sample['image'] = detail['image']
+                            self._capture(p,evidence_kind,sample['image'],sample['time'],sample=sample)
+                            if kind == 'card' and 'person_with_card' not in p['captured']:
+                                self._capture(p, 'person_with_card', crop(obs.frame, box), obs.time)
                             with self.db.connect() as conn:
-                                self._event(conn,p['id'],camera,raw,sample['time'],kind+'_captured',dict(sample=len(collector.samples)))
+                                self._event(conn,p['id'],camera,raw,sample['time'],evidence_kind+'_captured',
+                                            dict(sample=len(collector.samples),status=detail['status'] if detail else 'Captured'))
                     elif candidates and kind not in p['captured']:
                         self._capture(p, kind, crop(obs.frame, candidates[0][:4]), obs.time)
                         self.evaluate('id_card_visible' if kind=='card' else 'face_visible', p, obs.time, obs.frame)
@@ -384,8 +532,25 @@ class PersonMonitor:
                 from services.phase2 import combined_cross
                 count = conn.execute("SELECT COALESCE(SUM(CASE direction WHEN 'ENTRY' THEN 1 ELSE -1 END),0) FROM occupancy_events WHERE zone_id=?", (zone,)).fetchone()[0]
                 offset = conn.execute('SELECT value FROM application_settings WHERE name=?', ('occupancy.offset.'+zone,)).fetchone()
-                combined_cross(conn, self.store, zone, direction, at, max(0,count+(int(offset[0]) if offset else 0)), sid)
+                inside_after = max(0,count+(int(offset[0]) if offset else 0))
+                combined_cross(conn, self.store, zone, direction, at, inside_after, sid)
+            else:
+                inside_after = 0
+            if self.monitoring_session_id:
+                conn.execute('INSERT OR IGNORE INTO monitoring_session_links VALUES (?,?,?)',
+                             (self.monitoring_session_id, 'visit', sid))
+                if direction == 'ENTRY':
+                    self.session_entries += 1
+                else:
+                    self.session_exits += 1
             self._event(conn, jid, p['camera'], p['track'], at, 'person_entered' if direction == 'ENTRY' else 'person_exited', {'visit': sid})
+        if self.monitoring_session_id:
+            self.db.update_monitoring_session(
+                self.monitoring_session_id,
+                entries=self.session_entries,
+                exits=self.session_exits,
+                peak=inside_after,
+            )
         captured = self._capture(p, 'entry' if direction == 'ENTRY' else 'exit', frame, at, sid)
         if direction == 'EXIT' and not captured:
             with self.db.connect() as conn:
@@ -572,36 +737,185 @@ class PersonMonitor:
         for rule in self.rules.evaluate(event, p['zone'], p['camera'], p['id'], context, at):
             self.violation(rule, p, context, at, visit['id'] if visit else None, frame)
 
+    def _zone_obs_status(self, cam_ids, track_key, at):
+        if not cam_ids:
+            return 'Unavailable', None
+        if self.monitoring_stopped:
+            return 'Stopped', None
+        cam = cam_ids[0]
+        cam_state = self.statuses.get(cam)
+        if cam_state in ('Offline', 'Disconnected', 'Disabled', 'Ended', 'Frozen'):
+            return 'Unavailable', None
+        obs = self.camera_obs.get(cam)
+        if obs is None:
+            return 'Connecting', None
+        if not obs['valid']:
+            return 'Unavailable', None
+        stale_limit = max(5.0, float(self.cfg['system'].get('track_loss_seconds', 2.0)) * 3.0)
+        if (at - obs['time']).total_seconds() > stale_limit:
+            return 'Stale', len(obs[track_key])
+        return 'Live', len(obs[track_key])
+
     def snapshot(self, at):
-        """Compatibility view for the existing dashboard; no second occupancy engine."""
+        """Return live dashboard projection backed by real ROI observations and SQLite."""
+        from core.workflow_steps import project
         with self.db.connect() as conn:
-            row = conn.execute('SELECT * FROM combined_sessions ORDER BY rowid DESC LIMIT 1').fetchone()
+            combined_row = conn.execute('SELECT * FROM combined_sessions ORDER BY rowid DESC LIMIT 1').fetchone()
             baselines = {r['zone_id']: r['known'] for r in conn.execute('SELECT * FROM occupancy_baselines')}
-            events = [dict(r) for r in conn.execute('SELECT * FROM tracking_events ORDER BY rowid DESC LIMIT 50')]
-            evidence={r['journey_id']:r['path'] for r in reversed(conn.execute('SELECT journey_id,path FROM evidence_records WHERE available=1 ORDER BY rowid DESC LIMIT 200').fetchall())}
-        vault_zones = [z for z,v in self.zones.items() if v.get('zone_type')=='vault_inside']
-        branch_zones = [z for z,v in self.zones.items() if v.get('zone_type')=='branch_entrance']
-        inside = sum(self.occupancy(z) for z in vault_zones)
+            open_visits = conn.execute('SELECT * FROM visits WHERE exit IS NULL ORDER BY entry ASC').fetchall()
+            if self.monitoring_session_id:
+                events = list(self.session_events[-50:])
+                evidence_rows = list(self.session_evidence)
+            elif self.monitoring_stopped:
+                events = []
+                evidence_rows = []
+            else:
+                events = [dict(r) for r in conn.execute('SELECT * FROM tracking_events ORDER BY rowid DESC LIMIT 50')]
+                events.reverse()
+                evidence_rows = [dict(r) for r in conn.execute('SELECT journey_id,visit_id,time,kind,path FROM evidence_records WHERE available=1 ORDER BY rowid DESC LIMIT 200')]
+        vault_zones = [z for z, v in self.zones.items() if v.get('zone_type') == 'vault_inside']
+        branch_zones = [z for z, v in self.zones.items() if v.get('zone_type') == 'branch_entrance']
+        inside = max(0, sum(self.occupancy(z) for z in vault_zones))
         branch = sum(self.occupancy(z) for z in branch_zones)
-        known = bool(branch_zones) and all(baselines.get(z) for z in branch_zones)
-        outside = max(0,branch-inside) if known else None
-        s = dict(row) if row else {}
-        timeline=[dict(id=e['id'],time=e['time'],name=e['event'].replace('_',' ').title(),status='DONE',person=e['journey_id'] or '',evidence=evidence.get(e['journey_id'],''),remarks='') for e in reversed(events)]
-        elapsed = 0
-        if s:
-            elapsed = max(0, ((datetime.fromisoformat(s['end']) if s.get('end') else at)-datetime.fromisoformat(s['start'])).total_seconds())
-            s['persons'] = []
-            s['events'] = timeline
-        instruction = 'ONE PERSON INSIDE' if inside==1 else 'Monitoring active'
-        if any(not p.get('card_available',False) for p in self.tracks.values() if not p['lost']):
-            instruction += ' | ID Card Model Unavailable'
-        if known and branch<inside:
-            instruction += ' | Branch/vault count discrepancy: reconcile occupancy'
-        return dict(session=s or None, duration=elapsed, occupied=elapsed, stays={},
-            visible=sum(p['approaching'] and not p['lost'] for p in self.tracks.values()),
-            vault_visible=sum(self.observed_counts.get(z,0) for z in vault_zones),
-            instruction=instruction,workflow='PHASE 2',live_inside=max(0,inside),live_outside=outside,
-            outside_estimated=not known,phase2=True,events=timeline)
+        branch_known = bool(branch_zones) and all(baselines.get(z) for z in branch_zones)
+        branch_occupancy = branch if branch_known else None
+
+        outside_status, live_outside = self._zone_obs_status(self._outside_sources(), 'outside_tracks', at)
+        inside_status, observed_inside = self._zone_obs_status(self._inside_sources(), 'inside_tracks', at)
+        inside_discrepancy = (observed_inside is not None and inside_status in ('Live', 'Stale') and observed_inside != inside)
+
+        unsuccessful = ('missing', 'failed', 'lost', 'cancelled', 'unresolved', 'violation', 'unavailable', 'disconnected')
+        evidence_by_journey = {r.get('journey_id'): r['path'] for r in evidence_rows if r.get('journey_id') and r.get('path')}
+        timeline = [
+            dict(
+                id=e['id'], time=e['time'], name=e['event'].replace('_', ' ').title(),
+                status='INCOMPLETE' if any(word in e['event'] for word in unsuccessful) else 'DONE',
+                person=e.get('journey_id') or '', camera=e.get('camera_id') or '',
+                evidence=evidence_by_journey.get(e.get('journey_id'), ''), remarks='',
+            )
+            for e in events
+        ]
+
+        if self.monitoring_session_id and self.monitoring_start:
+            elapsed = max(0.0, (at.astimezone() - self.monitoring_start.astimezone()).total_seconds())
+            s = dict(id=self.monitoring_session_id, start=self.monitoring_start.isoformat(), end=None,
+                     entries=self.session_entries, exits=self.session_exits, status='ACTIVE',
+                     persons=[], events=timeline)
+        elif self.monitoring_stopped:
+            elapsed = 0.0
+            s = None
+        else:
+            s = dict(combined_row) if combined_row else {}
+            elapsed = 0.0
+            if s:
+                elapsed = max(0.0, ((datetime.fromisoformat(s['end']) if s.get('end') else at) - datetime.fromisoformat(s['start'])).total_seconds())
+                s['persons'] = []
+                s['events'] = timeline
+
+        entry_time_unknown = inside > 0 and not open_visits
+        dwell_seconds = 0.0
+        if open_visits:
+            dwell_seconds = max(0.0, (at.astimezone() - datetime.fromisoformat(open_visits[0]['entry']).astimezone()).total_seconds())
+        elif self.monitoring_session_id and self.monitoring_start and not entry_time_unknown:
+            dwell_seconds = elapsed
+
+        face_card_by_person = {}
+        entry_exit_snaps = []
+        for rec in evidence_rows:
+            kind = rec.get('kind', '')
+            if kind in ('entry', 'exit', 'zone_entry', 'zone_exit'):
+                entry_exit_snaps.append(dict(rec))
+            jid = rec.get('journey_id')
+            if not jid:
+                continue
+            card = face_card_by_person.setdefault(jid, dict(
+                id=jid, arrived=rec['time'], person_path='', card_path='', face_path='',
+                card_time=None, face_time=None, status='PENDING',
+            ))
+            if kind in ('arrival', 'approach') and not card['person_path']:
+                card['person_path'] = rec['path']
+                card['arrived'] = rec['time']
+            elif kind == 'card':
+                card['card_path'] = rec['path']
+                card['card_time'] = rec['time']
+            elif kind == 'face':
+                card['face_path'] = rec['path']
+                card['face_time'] = rec['time']
+            if card['face_path'] and card['card_path']:
+                card['status'] = 'DONE'
+            elif card['face_path'] or card['card_path']:
+                card['status'] = 'IN PROGRESS'
+        face_card_snaps = list(face_card_by_person.values())
+        if s is not None:
+            s['persons'] = face_card_snaps
+
+        workflows = {}
+        workflow_labels = {}
+        seen_journeys = []
+        for e in events:
+            jid = e.get('journey_id')
+            if jid and jid not in seen_journeys:
+                seen_journeys.append(jid)
+        for p in self.tracks.values():
+            if not p['lost'] and p['id'] not in seen_journeys:
+                seen_journeys.append(p['id'])
+        track_by_jid = {p['id']: p for p in self.tracks.values()}
+        rfid_enabled = any(r.get('enabled', True) for r in self.readers.values())
+        rfid_ok = any(r.get('enabled', True) and self.reader_online.get(r['id'], True) for r in self.readers.values()) if rfid_enabled else True
+        for idx, jid in enumerate(seen_journeys, start=1):
+            tinfo = track_by_jid.get(jid, {})
+            face_ok = tinfo.get('face_available') is not False
+            card_ok = tinfo.get('card_available') is not False
+            workflow_labels[jid] = f"Person {idx} ({tinfo.get('camera', 'cam')}:{tinfo.get('track', jid[-4:])})" if tinfo else f"Person {idx} ({jid[-6:]})"
+            workflows[jid] = project(jid, events, evidence=evidence_rows,
+                                     face_available=face_ok, card_available=card_ok, rfid_available=rfid_ok)
+
+        instruction = 'Monitoring stopped' if self.monitoring_stopped else ('ONE PERSON INSIDE' if inside == 1 else 'Monitoring active')
+        presenting = next((p for p in self.tracks.values() if not p['lost'] and p.get('scanning')), None)
+        if presenting and not self.monitoring_stopped:
+            kinds = {row['kind'] for row in evidence_rows if row['journey_id'] == presenting['id']}
+            if 'face' not in kinds:
+                instruction = ('Card candidate captured. Look towards the camera.'
+                               if 'card_candidate' in kinds else 'Look towards the camera')
+            elif 'card' in kinds:
+                instruction = 'Face captured. Card captured.'
+            elif 'card_candidate' in kinds:
+                instruction = 'Face captured. Card requires review.'
+            elif presenting.get('card_visible'):
+                instruction = 'Hold the card steady'
+            else:
+                instruction = 'Face captured. Show your ID card beside your face.'
+        if not self.monitoring_stopped and inside_discrepancy:
+            instruction += f' | Inside discrepancy: observed {observed_inside} vs crossing {inside}'
+        if not self.monitoring_stopped and any(not p.get('card_available', False) for p in self.tracks.values() if not p['lost']):
+            instruction += ' | Card capture unavailable'
+        return dict(
+            session=s or None,
+            combined_session=dict(combined_row) if combined_row else None,
+            duration=elapsed,
+            occupied=dwell_seconds,
+            entry_time_unknown=entry_time_unknown,
+            stays={},
+            visible=live_outside or 0,
+            vault_visible=sum(self.observed_counts.get(z, 0) for z in vault_zones),
+            instruction=instruction,
+            workflow='STOPPED' if self.monitoring_stopped else 'ACTIVE',
+            live_inside=inside,
+            observed_inside=observed_inside,
+            inside_status=inside_status,
+            inside_discrepancy=inside_discrepancy,
+            live_outside=live_outside,
+            outside_status=outside_status,
+            outside_estimated=False,
+            branch_occupancy=branch_occupancy,
+            phase2=True,
+            events=timeline,
+            workflows=workflows,
+            workflow_labels=workflow_labels,
+            evidence_records=evidence_rows,
+            entry_exit_snaps=entry_exit_snaps,
+            face_card_snaps=face_card_snaps,
+        )
 
     def manual_association(self, journey, uid, reason, actor):
         if not reason.strip() or not actor.strip():
@@ -657,12 +971,19 @@ class PersonMonitor:
             self.record_until=at+timedelta(seconds=10)
         if any(action in rule['actions'] for action in ('violation', 'warning', 'critical')):
             with self.db.connect() as conn:
+                vid = self.store.uid()
                 conn.execute('INSERT INTO violations VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)',
-                             (self.store.uid(), at.isoformat(), p['zone'], p['camera'], p.get('id'), visit,
+                             (vid, at.isoformat(), p['zone'], p['camera'], p.get('id'), visit,
                               rule['id'], rule['version'], rule['severity'], self.store.json(rule['conditions']),
                               self.store.json(context), 'OPEN', ''))
+                if self.monitoring_session_id:
+                    conn.execute('INSERT OR IGNORE INTO monitoring_session_links VALUES (?,?,?)',
+                                 (self.monitoring_session_id, 'violation', vid))
+                    self.session_violations += 1
                 if visit:
                     conn.execute("UPDATE visits SET compliance='NON_COMPLIANT' WHERE id=?", (visit,))
+            if self.monitoring_session_id:
+                self.db.update_monitoring_session(self.monitoring_session_id, violations=self.session_violations)
         if p.get('id') and 'review' in rule['actions']:
             self.review(p['id'], 'rule_manual_review', at)
         if p.get('id') and (rule.get('evidence') or 'snapshot' in rule['actions']):

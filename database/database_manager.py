@@ -126,3 +126,136 @@ class Database:
                 db.execute('INSERT INTO audit_logs(time,action,reference) VALUES (?,?,?)',
                            (datetime.now().astimezone().isoformat(), 'SESSION_RETENTION_ARCHIVE', row[0]))
             db.execute("DELETE FROM sessions WHERE id=? AND end IS NOT NULL", (sid,))
+
+    def next_monitoring_id(self, now):
+        local = now.astimezone()
+        day = local.strftime("%Y%m%d")
+        key = "MON:" + day
+        with self.connect() as db:
+            seq, = db.execute(
+                "INSERT INTO sequences VALUES (?,1) ON CONFLICT(day) DO UPDATE "
+                "SET value=value+1 RETURNING value", (key,)
+            ).fetchone()
+        return f"MON-{day}-{seq:04d}"
+
+    def start_monitoring_session(self, sid, at, occupancy=0):
+        stamp = at.astimezone().isoformat()
+        with self.connect() as db:
+            for row in db.execute("SELECT id, start FROM monitoring_sessions WHERE end IS NULL").fetchall():
+                dur = max(0.0, (at.astimezone() - datetime.fromisoformat(row["start"]).astimezone()).total_seconds())
+                db.execute(
+                    "UPDATE monitoring_sessions SET end=?, duration=?, status='INTERRUPTED' WHERE id=?",
+                    (stamp, dur, row["id"]),
+                )
+            db.execute(
+                "INSERT INTO monitoring_sessions(id, start, entries, exits, peak_occupancy, status, violations) "
+                "VALUES (?, ?, 0, 0, ?, 'ACTIVE', 0)",
+                (sid, stamp, max(0, int(occupancy))),
+            )
+
+    def update_monitoring_session(self, sid, *, entries=None, exits=None, peak=None, violations=None):
+        if not sid:
+            return
+        with self.connect() as db:
+            row = db.execute("SELECT entries, exits, peak_occupancy, violations FROM monitoring_sessions WHERE id=?", (sid,)).fetchone()
+            if not row:
+                return
+            db.execute(
+                "UPDATE monitoring_sessions SET entries=?, exits=?, peak_occupancy=?, violations=? WHERE id=?",
+                (
+                    row["entries"] if entries is None else int(entries),
+                    row["exits"] if exits is None else int(exits),
+                    row["peak_occupancy"] if peak is None else max(row["peak_occupancy"], int(peak)),
+                    row["violations"] if violations is None else int(violations),
+                    sid,
+                ),
+            )
+
+    def end_monitoring_session(self, sid, at, status="COMPLETED"):
+        if not sid:
+            return
+        local_end = at.astimezone()
+        with self.connect() as db:
+            row = db.execute("SELECT start FROM monitoring_sessions WHERE id=?", (sid,)).fetchone()
+            if not row:
+                return
+            dur = max(0.0, (local_end - datetime.fromisoformat(row["start"]).astimezone()).total_seconds())
+            db.execute(
+                "UPDATE monitoring_sessions SET end=?, duration=?, status=? WHERE id=?",
+                (local_end.isoformat(), dur, status, sid),
+            )
+
+    def link_monitoring_record(self, sid, kind, record_id):
+        if not sid or not record_id:
+            return
+        with self.connect() as db:
+            db.execute(
+                "INSERT OR IGNORE INTO monitoring_session_links VALUES (?, ?, ?)",
+                (sid, kind, str(record_id)),
+            )
+
+    def mark_monitoring_report(self, sid, path):
+        with self.connect() as db:
+            db.execute("UPDATE monitoring_sessions SET report=? WHERE id=?", (str(path), sid))
+
+    def monitoring_history(self, search="", start="", end="", status=""):
+        query = "SELECT * FROM monitoring_sessions WHERE instr(lower(id), lower(?))>0"
+        params = [search]
+        if status:
+            query += " AND status=?"
+            params.append(status)
+        query += " ORDER BY start DESC, id DESC"
+        with self.connect() as db:
+            rows = [dict(r) for r in db.execute(query, params)]
+        filtered = []
+        for row in rows:
+            local_start = datetime.fromisoformat(row["start"]).astimezone()
+            local_date = local_start.date().isoformat()
+            if start and local_date < start:
+                continue
+            if end and local_date > end:
+                continue
+            if row["end"]:
+                local_end = datetime.fromisoformat(row["end"]).astimezone()
+                end_date = local_end.date().isoformat()
+                end_time = local_end.strftime("%H:%M:%S")
+                dur = row["duration"] if row["duration"] is not None else max(0.0, (local_end - local_start).total_seconds())
+            else:
+                end_date = ""
+                end_time = ""
+                dur = row["duration"]
+            row.update(
+                start_date=local_date,
+                start_time=local_start.strftime("%H:%M:%S"),
+                end_date=end_date,
+                end_time=end_time,
+                duration_seconds=dur,
+                report_available="Available" if row.get("report") and Path(row["report"]).is_file() else "Not generated",
+            )
+            filtered.append(row)
+        return filtered
+
+    def get_monitoring_session(self, sid):
+        with self.connect() as db:
+            row = db.execute("SELECT * FROM monitoring_sessions WHERE id=?", (sid,)).fetchone()
+            if not row:
+                return None
+            session = dict(row)
+            links = db.execute("SELECT kind, record_id FROM monitoring_session_links WHERE session_id=?", (sid,)).fetchall()
+            by_kind = {}
+            for link in links:
+                by_kind.setdefault(link["kind"], []).append(link["record_id"])
+            start, end = session["start"], session["end"] or datetime.now().astimezone().isoformat()
+
+            def _fetch(table, kind, time_col="time"):
+                ids = by_kind.get(kind, [])
+                if ids:
+                    marks = ",".join("?" for _ in ids)
+                    return [dict(r) for r in db.execute(f"SELECT * FROM {table} WHERE id IN ({marks}) ORDER BY rowid", ids)]
+                return [dict(r) for r in db.execute(f"SELECT * FROM {table} WHERE {time_col}>=? AND {time_col}<=? ORDER BY rowid", (start, end))]
+
+            events = _fetch("tracking_events", "event")
+            snapshots = _fetch("evidence_records", "evidence")
+            visits = _fetch("visits", "visit", "entry")
+            violations = _fetch("violations", "violation")
+        return dict(session=session, events=events, snapshots=snapshots, visits=visits, violations=violations)

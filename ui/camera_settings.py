@@ -3,7 +3,7 @@ import re
 import subprocess
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtWidgets import (QButtonGroup, QFileDialog, QHBoxLayout, QInputDialog, QLabel,
+from PySide6.QtWidgets import (QButtonGroup, QFileDialog, QHBoxLayout, QInputDialog, QLabel, QMessageBox,
                                QLineEdit, QPushButton, QStackedWidget, QVBoxLayout, QWidget)
 
 from config import (RESOLUTIONS, _ENVIRONMENT, default_config, normalize_camera_url,
@@ -174,6 +174,10 @@ class CameraForm(QWidget):
         self.disconnect_button = QPushButton("Disconnect")
         self.save_button = QPushButton("Save Configuration")
         self.save_button.setObjectName("primary")
+        self.remove_button = QPushButton("Remove Camera")
+        self.roi_button = QPushButton("Configure ROI")
+        self.roi_button.clicked.connect(lambda: self.editor.canvas.setFocus())
+        self.remove_button.setStyleSheet("color:#bc2941;")
 
         actions_top = QHBoxLayout()
         actions_top.addWidget(self.test_button)
@@ -181,8 +185,12 @@ class CameraForm(QWidget):
         actions_bottom = QHBoxLayout()
         actions_bottom.addWidget(self.disconnect_button)
         actions_bottom.addWidget(self.save_button)
+        actions_remove = QHBoxLayout()
+        actions_remove.addWidget(self.remove_button)
+        actions_remove.addWidget(self.roi_button)
         body.addLayout(actions_top)
         body.addLayout(actions_bottom)
+        body.addLayout(actions_remove)
 
         self.help = caption("", True)
         body.addWidget(self.help)
@@ -269,6 +277,7 @@ class CameraSettings(SettingsPage):
         self.content.addLayout(controls)
         self.pages = QStackedWidget()
         self.cameras = {}
+        self.tab_buttons = {}
         self.buttons = QButtonGroup(self)
         self.controls = controls
 
@@ -280,12 +289,9 @@ class CameraSettings(SettingsPage):
         self.buttons.idClicked.connect(self.pages.setCurrentIndex)
 
         controls.addStretch()
-        add = QPushButton("Add camera")
+        add = QPushButton("Add Camera")
         add.clicked.connect(self.add_camera)
         controls.addWidget(add)
-        remove = QPushButton("Delete camera")
-        remove.clicked.connect(self.delete_camera)
-        controls.addWidget(remove)
 
         self.mode = checkbox("Synchronized video test", cfg["system"]["video_mode"])
         self.mode.setVisible(cfg["system"]["developer_mode"])
@@ -303,13 +309,14 @@ class CameraSettings(SettingsPage):
         return zones or DEFAULT_ZONES, assigned
 
     def _register_camera(self, name, label, page, insert_index, *, select=False):
-        self.cameras[name] = page
-        index = self.pages.addWidget(page)
         button = QPushButton(label)
         button.setMinimumSize(128, 34)
         button.setCheckable(True)
         button.setStyleSheet("QPushButton:checked {background:#e5efff;border:1px solid #8db5ff;"
                              "color:#194fb6;font-weight:600;}")
+        self.cameras[name] = page
+        self.tab_buttons[name] = button
+        index = self.pages.addWidget(page)
         self.controls.insertWidget(insert_index, button)
         self.buttons.addButton(button, index)
         if select:
@@ -319,13 +326,11 @@ class CameraSettings(SettingsPage):
         page.connect_button.clicked.connect(lambda _=False, n=name: self.connect_camera(n))
         page.disconnect_button.clicked.connect(lambda _=False, n=name: self.disconnect_camera(n))
         page.save_button.clicked.connect(self.submit)
+        page.remove_button.clicked.connect(lambda _=False, n=name: self.remove_camera(n))
         page.fields["name"].textChanged.connect(lambda text, n=name: self._update_tab_label(n, text))
 
     def _update_tab_label(self, name, text):
-        page = self.cameras.get(name)
-        if not page:
-            return
-        button = self.buttons.button(self.pages.indexOf(page))
+        button = self.tab_buttons.get(name)
         if button:
             button.setText(text.strip() or name)
 
@@ -408,29 +413,35 @@ class CameraSettings(SettingsPage):
         page = CameraForm(name, cfg, zones=zones, assigned_zone="")
         self._register_camera(name, name, page, len(self.cameras), select=True)
 
-    def delete_camera(self):
-        page = self.pages.currentWidget()
-        name = next((k for k, v in self.cameras.items() if v is page), None)
-        if name in ("entrance", "vault"):
-            self.error.setText("The original cameras support legacy sessions. Disable their source to retain historical compatibility.")
+    def remove_camera(self, name=None):
+        self.error.hide()
+        name = name or self.current_camera()
+        page = self.cameras.get(name)
+        if not page:
+            return
+        if len(self.cameras) <= 1:
+            message = "At least one camera is required."
+            page.set_feedback(message, error=True)
+            self.error.setText(message)
             self.error.show()
             return
-        if name:
-            index = self.pages.indexOf(page)
-            button = self.buttons.button(index)
-            if button:
-                self.buttons.removeButton(button)
-                button.deleteLater()
-            self.pages.removeWidget(page)
-            page.deleteLater()
-            del self.cameras[name]
-            for i in range(self.pages.count()):
-                current = self.pages.widget(i)
-                key = next(k for k, v in self.cameras.items() if v is current)
-                tab_label = self.cameras[key].fields["name"].text().strip() or key
-                for b in self.buttons.buttons():
-                    if b.text() in (key, tab_label, self.cfg["cameras"].get(key, {}).get("name", key.title())):
-                        self.buttons.setId(b, i)
+        self.disconnect_requested.emit(name)
+        button = self.tab_buttons.pop(name, None)
+        if button:
+            self.buttons.removeButton(button)
+            button.deleteLater()
+        self.pages.removeWidget(page)
+        page.deleteLater()
+        del self.cameras[name]
+        for i in range(self.pages.count()):
+            current = self.pages.widget(i)
+            key = next(k for k, v in self.cameras.items() if v is current)
+            tab_btn = self.tab_buttons.get(key)
+            if tab_btn:
+                self.buttons.setId(tab_btn, i)
+                tab_btn.setChecked(current is self.pages.currentWidget())
+
+    delete_camera = remove_camera
 
     def _synchronize(self, enabled):
         for name, page in self.cameras.items():
@@ -494,7 +505,7 @@ class CameraSettings(SettingsPage):
             for key, default in defaults.items():
                 if key not in self.cfg["cameras"].get(name, {}) and result["cameras"][name][key] == default:
                     result["cameras"][name].pop(key)
-            result["roi"][name] = deepcopy(page.editor.shapes)
+            result["roi"][name] = page.editor.export_shapes()
         if pending_secrets:
             validate_config(result)
             store = credential_service.CredentialStore()

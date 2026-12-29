@@ -13,6 +13,7 @@ class EnterpriseRuntime(QObject):
     notice = Signal(str)
     summary_ready = Signal(dict)
     test_finished = Signal(str, bool, str)
+    report_finished = Signal(str)
 
     def __init__(self, runtime):
         super().__init__(runtime)
@@ -44,7 +45,7 @@ class EnterpriseRuntime(QObject):
         self.summary_ready.connect(self.live_overlays)
         self.pages.people.merge_requested.connect(self.merge)
         runtime.window.reports_page.requested.connect(self.phase2_report)
-        runtime.window.live.correction_requested.connect(self.correct_occupancy)
+        self.report_finished.connect(self._on_report_finished)
         self.automatic_future=None
         self.next_automatic=0
         self.started_at=monotonic()
@@ -68,12 +69,16 @@ class EnterpriseRuntime(QObject):
             camera.visible = sum(p['track'].startswith(name+':') and p['tracking']=='Tracked' for p in state['people'])
             if self.runtime.cfg.get('_phase2'):
                 records=[p for p in state['people'] if p['track'].startswith(name+':')]
-                camera.info.setText('\n'.join(f"{self.runtime.labels[p['track']]} | RFID: {p['rfid']} | Dwell: {p['dwell']} s\n{p['instruction']}" for p in records[:4]) or 'No active tracked persons')
-                camera.info.show()
+                camera.diagnostic_text = '\n'.join(f"{self.runtime.labels[p['track']]} | RFID: {p['rfid']} | Dwell: {p['dwell']} s | {p['instruction']}" for p in records[:4]) or 'No active tracked persons'
+                camera.info.hide()
             camera.repaint_views()
 
     def reload(self):
         if not self.ready: return
+        from copy import deepcopy
+        self.runtime.cfg['roi'] = deepcopy(self.runtime.window.cfg.get('roi', self.runtime.cfg['roi']))
+        if hasattr(self.runtime.sessions, 'person_monitor'):
+            self.runtime.sessions.person_monitor.cfg['roi'] = deepcopy(self.runtime.cfg['roi'])
         if self.runtime.cfg.get('_phase2') and monotonic()>=self.next_automatic and (self.automatic_future is None or self.automatic_future.done()):
             if self.automatic_future:
                 try:self.automatic_future.result()
@@ -84,9 +89,10 @@ class EnterpriseRuntime(QObject):
         self.submit(self.runtime.sessions.person_monitor.reload)
         regions = self.pages.store.configs('detection_regions')
         for name, camera in self.runtime.window.live.cameras.items():
-            camera.regions = [r for r in regions if r['camera_id']==name] if self.runtime.cfg['system']['developer_mode'] else []
-            if not camera.regions and self.runtime.cfg['system']['developer_mode']:
-                camera.regions = [dict(kind=k, points=v) for k,v in self.runtime.cfg['roi'][name].items() if k not in ('reverse','ignored')]
+            camera.regions = [r for r in regions if r['camera_id']==name]
+            if not camera.regions:
+                camera.regions = [dict(kind=k, points=v) for k,v in self.runtime.cfg['roi'].get(name, {}).items() if k not in ('reverse','ignored') and isinstance(v, list) and v]
+            camera.repaint_views()
         for reader in self.adapters.values(): reader.close()
         self.adapters.clear()
         self.reader_status.clear()
@@ -201,16 +207,19 @@ class EnterpriseRuntime(QObject):
         if len(self.pending) < 16:
             self.pending.append(self.reports.submit(export, self.runtime.db, kind, reference, path))
 
+    def _on_report_finished(self, path):
+        self.notice.emit(f"Saved report: {path}")
+        if hasattr(self.runtime.window, 'refresh_sessions'):
+            self.runtime.window.refresh_sessions()
+
     def phase2_report(self,kind,reference,path):
         from services.phase2_reports import export as phase2_export
+        def _run():
+            out = phase2_export(self.runtime.db, kind, reference, path)
+            self.report_finished.emit(out)
+            return out
         if len(self.pending)<16:
-            self.pending.append(self.reports.submit(phase2_export,self.runtime.db,kind,reference,path))
-
-    def correct_occupancy(self,zone,value,reason):
-        if not self.ready:
-            self.notice.emit('Start monitoring before reconciling occupancy.');return
-        from services.phase2 import reconcile
-        self.submit(reconcile,self.runtime.sessions.person_monitor,zone,value,reason,getpass.getuser())
+            self.pending.append(self.reports.submit(_run))
 
     def stop(self):
         self.timer.stop()

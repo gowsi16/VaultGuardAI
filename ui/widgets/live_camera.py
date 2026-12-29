@@ -7,15 +7,20 @@ from ui.icons import icon
 
 
 class Viewport(QWidget):
-    def __init__(self, source):
+    def __init__(self, source, diagnostic=False):
         super().__init__()
         self.source = source
-        self.setMinimumHeight(122)
+        self.diagnostic = diagnostic
+        self.setMinimumHeight(100)
         self.camera = icon("camera", "#97aec9", 36).pixmap(36)
         self.people = icon("users", "#e6efff", 16).pixmap(16)
 
-    def mouseDoubleClickEvent(self,event):
-        self.source.fullscreen()
+    def mouseDoubleClickEvent(self, event):
+        if not self.diagnostic and event.button() == Qt.LeftButton:
+            self.source.fullscreen()
+            event.accept()
+        else:
+            super().mouseDoubleClickEvent(event)
 
     def paintEvent(self, event):
         p = QPainter(self)
@@ -34,19 +39,20 @@ class Viewport(QWidget):
             rect = QRect(QPoint(), image.size().scaled(self.size(), Qt.KeepAspectRatio))
             rect.moveCenter(self.rect().center())
             p.drawImage(rect, image)
-            if self.source.overlay.isChecked():
+            if self.source.overlay.isChecked() or self.diagnostic:
                 self._boxes(p, rect)
-        font = p.font()
-        font.setPixelSize(12)
-        p.setFont(font)
-        text = f"{self.source.visible} visible"
-        pill = QRect(12, self.height() - 37, p.fontMetrics().horizontalAdvance(text) + 44, 26)
-        p.setPen(Qt.NoPen)
-        p.setBrush(QColor(6, 18, 36, 175))
-        p.drawRoundedRect(pill, 6, 6)
-        p.drawPixmap(pill.x() + 9, pill.y() + 5, self.people)
-        p.setPen(Qt.white)
-        p.drawText(pill.adjusted(31, 0, 0, 0), Qt.AlignLeft | Qt.AlignVCenter, text)
+        if self.diagnostic:
+            font = p.font()
+            font.setPixelSize(12)
+            p.setFont(font)
+            text = f"{self.source.visible} visible"
+            pill = QRect(12, self.height() - 37, p.fontMetrics().horizontalAdvance(text) + 44, 26)
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(6, 18, 36, 175))
+            p.drawRoundedRect(pill, 6, 6)
+            p.drawPixmap(pill.x() + 9, pill.y() + 5, self.people)
+            p.setPen(Qt.white)
+            p.drawText(pill.adjusted(31, 0, 0, 0), Qt.AlignLeft | Qt.AlignVCenter, text)
         p.end()
 
     def _empty(self, p):
@@ -71,8 +77,8 @@ class Viewport(QWidget):
         painter.setClipRect(rect, Qt.IntersectClip)
         sx = rect.width() / self.source.frame_size[0]
         sy = rect.height() / self.source.frame_size[1]
-        for region in self.source.regions:
-            points = QPolygonF([QPointF(rect.x()+x*rect.width(),rect.y()+y*rect.height()) for x,y in region['points']])
+        for region in self.source.regions if self.diagnostic else ():
+            points = QPolygonF([QPointF(rect.x() + x * rect.width(), rect.y() + y * rect.height()) for x, y in region['points']])
             painter.setPen(QPen(QColor('#ffd165'), 2))
             painter.setBrush(Qt.NoBrush)
             if len(points) == 2:
@@ -81,16 +87,22 @@ class Viewport(QWidget):
                 painter.drawPolygon(points)
             if points:
                 painter.drawText(points[0], region['kind'])
-        for x1, y1, x2, y2, label in self.source.boxes:
+        colors = {'person': QColor('#52e5bb'), 'card': QColor('#38bdf8'), 'face': QColor('#a78bfa')}
+        for entry in self.source.boxes:
+            x1, y1, x2, y2, label = entry[:5]
+            kind = entry[5] if len(entry) > 5 else ('card' if str(label) == 'ID card' else 'face' if str(label) == 'Face' else 'person')
+            if not self.diagnostic and kind != 'person':
+                continue
             box = QRectF(rect.x() + x1 * sx, rect.y() + y1 * sy, (x2 - x1) * sx, (y2 - y1) * sy)
-            color = QColor("#52e5bb")
+            color = colors.get(kind, colors['person'])
             painter.setPen(QPen(color, 2))
             painter.drawRect(box)
-            title = QRectF(box.x(), max(rect.top(), box.y() - 20),
-                           painter.fontMetrics().horizontalAdvance(str(label)) + 12, 20)
-            painter.fillRect(title, color)
-            painter.setPen(QColor("#081a30"))
-            painter.drawText(title, Qt.AlignCenter, str(label))
+            if self.diagnostic:
+                title = QRectF(box.x(), max(rect.top(), box.y() - 20),
+                               painter.fontMetrics().horizontalAdvance(str(label)) + 12, 20)
+                painter.fillRect(title, color)
+                painter.setPen(QColor("#081a30"))
+                painter.drawText(title, Qt.AlignCenter, str(label))
         painter.restore()
 
 
@@ -121,7 +133,9 @@ class LiveCamera(QFrame):
         self.regions = []
         self.visible = 0
         self.empty_text = "Connecting to camera"
+        self.diagnostic_text = ""
         self.expanded = None
+        self.expanded_info = None
         layout = QVBoxLayout(self)
         layout.setContentsMargins(1, 1, 1, 1)
         layout.setSpacing(0)
@@ -137,7 +151,8 @@ class LiveCamera(QFrame):
         header.addWidget(self.status, 0, Qt.AlignVCenter)
         self.overlay = _tool("layers", "Show detection boxes")
         self.overlay.setCheckable(True)
-        self.overlay.setChecked(overlay)
+        self.overlay.setChecked(True)
+        self.overlay.hide()
         self.overlay.toggled.connect(self.repaint_views)
         header.addWidget(self.overlay)
         expand = _tool("expand", "Full screen")
@@ -187,27 +202,40 @@ class LiveCamera(QFrame):
         self.boxes = boxes or []
         self.repaint_views()
 
+    def _diagnostic_summary(self):
+        details = self.toolTip() or "Live stream"
+        diag = self.diagnostic_text or "No active tracked persons"
+        return f"Camera: {self.title}  •  {self.status.text()}  •  {details}\n{diag}"
+
     def repaint_views(self):
         self.viewport.update()
         if self.expanded is not None:
             self.expanded.update()
+        if self.expanded_info is not None:
+            self.expanded_info.setText(self._diagnostic_summary())
 
     def fullscreen(self):
         dialog = QDialog(self)
-        dialog.setWindowTitle(self.title)
+        dialog.setWindowTitle(f"{self.title} — Diagnostic View")
         layout = QVBoxLayout(dialog)
         layout.setContentsMargins(0, 0, 0, 0)
         bar = QHBoxLayout()
         bar.setContentsMargins(16, 5, 16, 5)
-        bar.addWidget(QLabel(self.title))
+        bar.addWidget(QLabel(f"{self.title} (Diagnostic Fullscreen)"))
         bar.addStretch()
         close = _tool("close", "Close full screen (Esc)")
         close.clicked.connect(dialog.reject)
         bar.addWidget(close)
         layout.addLayout(bar)
-        self.expanded = Viewport(self)
+        self.expanded = Viewport(self, diagnostic=True)
         layout.addWidget(self.expanded, 1)
+        self.expanded_info = QLabel(self._diagnostic_summary())
+        self.expanded_info.setTextFormat(Qt.PlainText)
+        self.expanded_info.setWordWrap(True)
+        self.expanded_info.setStyleSheet("background:#0f1e30;color:#c8d8eb;padding:8px 16px;font-size:12px;")
+        layout.addWidget(self.expanded_info)
         dialog.showFullScreen()
         dialog.exec()
         self.expanded = None
+        self.expanded_info = None
         dialog.deleteLater()

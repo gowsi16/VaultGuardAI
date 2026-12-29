@@ -44,7 +44,7 @@ def test_start_restart_and_exit_without_models_or_hardware(tmp_path):
 
     main.MainWindow = CheckedWindow
     assert main.main() == 0
-    assert seen == [("PHASE 2", "Monitoring active", "Missing", "Offline", True)] * 2, seen
+    assert seen == [("ACTIVE", "Monitoring active", "Missing", "Offline", True)] * 2, seen
     assert not (main.ROOT / "storage" / "monitor.lock").exists()
     """
     env = dict(os.environ, QT_QPA_PLATFORM="offscreen")

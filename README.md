@@ -1,14 +1,10 @@
-Phase 2 configuration, installation, operation and validation: [docs/PHASE2.md](docs/PHASE2.md).
-
 # VaultGuardAI
 
-**VaultGuardAI · Phase 1 · V1.0**
+**VaultGuardAI**
 
-Native Python 3.11 desktop software for one entrance and one vault camera pair. All video processing, evidence and reports stay local. The app measures observed activity and capture completion. It does **not** verify a person's identity, read card text, store embeddings or match individuals across cameras.
+Native Python 3.11 / PySide6 desktop software for multi-camera vault entrance and inside monitoring. All video processing, evidence and reports stay local. The app measures observed activity, ROI counts, doorway crossings and capture completion. It does **not** verify facial identity, read card text or invent simulated events.
 
-![Live Monitoring with no cameras connected](docs/dashboard.png)
-
-[View the configured options and factory settings](docs/SETTINGS.md)
+See [Operations and Architecture](docs/PHASE2.md) and [Monitoring Options](docs/SETTINGS.md).
 
 ## Install
 
@@ -58,14 +54,24 @@ Only install trusted weights. In particular a PyTorch checkpoint can execute cod
 
 Check the upstream terms for the [Ultralytics software and models](https://github.com/ultralytics/ultralytics/blob/main/LICENSE) and [YuNet](https://github.com/opencv/opencv_zoo/blob/main/models/face_detection_yunet/LICENSE) before redistribution or deployment. The two public model downloads used for local testing had SHA-256 digests `0ebbc80d4a7680d14987a577cd21342b65ecfd94632bd9a8da63ae6417644ee1` and `8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4`, respectively. Model binaries are excluded from source control.
 
-## Camera setup
+## Camera setup & RTSP URLs
 
-1. Launch the app under the Windows or Ubuntu account that will run monitoring. All configuration pages open directly.
-2. Open **Camera Configuration**. Choose each source independently. USB defaults are indices 0 and 1. Set the requested resolution and frame rate, orientation, flip and reconnect delay. Compare actual dimensions and measured rates after connection. External streams determine their own output sizes.
-3. For a protected IP or RTSP stream, set an environment variable containing the full URL before launch. Enter the literal reference `${VAULT_CAMERA}` in the camera URL field. Use a separate variable for each camera. Never put credentials in YAML. Avoid typing secrets into shell history or copying them into logs.
-4. Save and restart monitoring. Draw the entrance area around people approaching the door and a smaller presentation area where one person can show a card. Draw ignored regions over irrelevant areas. Use the camera's final rotation and flip before calibrating geometry.
-5. In the vault view draw outside and inside zones on opposite sides of the doorway. Span the walking path with the crossing line. The person's feet must reach both zones and travel past the line's dead band. Set the door region for the optional door detector. Reverse direction if the observed movement is inverted. Coordinates are fractions of the oriented image, so a change of aspect ratio or camera angle merits recalibration.
-6. Choose **Save changes** and restart. Factory YAML lives in `config/`. The saved override is `storage/settings.yaml`. Editing factory values won't override a saved snapshot. Back up settings before modifying them by hand.
+1. Launch the app under the Windows or Ubuntu account that will run monitoring (`.\.venv\Scripts\python.exe main.py` on Windows, `.venv/bin/python main.py` on Ubuntu).
+2. Open **Configuration -> Camera Configuration**. For each camera configure:
+   - **Camera Name** and **Zone selection** (`vault_inside`, `vault_entrance`, `branch_entrance`)
+   - **RTSP / IP URL** (with Show/Hide toggle and special-character credential encoding)
+   - **Test Connection**, **Connect Camera**, **Disconnect**, **Save Configuration**, and **Remove Camera** (preserving historical session/visit references in SQLite)
+3. Credentials are encrypted via OS storage (Windows DPAPI / libsecret keyring) or environment variable references (`${VAULT_CAMERA}`), and redacted from logs.
+4. Draw **Outside ROI**, **Doorway ROI**, **Inside ROI**, **Entry line**, **Exit line**, **Ignore ROI**, and **Reverse entry and exit direction** per camera directly on the Live Preview & Monitoring Regions canvas. Coordinates are saved normalized `[0..1]`.
+5. Choose **Save changes**. Factory YAML lives in `config/`. Saved overrides live in `storage/settings.yaml`.
+
+## Live Monitoring, Sessions & History
+
+* **Monitoring Sessions vs. Vault Visits.** Every click of **Start Monitoring** starts a new session (`MON-YYYYMMDD-XXXX`), resets session entry/exit counters to zero, clears the Live Activity timeline, and resets per-person workflow indicators to **Pending** while retaining all prior sessions and evidence. Repeated **Start Monitoring** clicks while active do not duplicate sessions. **Stop Monitoring** records end date/time, duration, and status without fabricating exits; if occupants remain inside, physical occupancy is preserved and dwell displays **Unknown** when original entry time is unavailable.
+* **Live Outside.** Counts distinct confirmed person tracks currently inside the configured **Outside ROI** (excluding inside-vault or ignored areas), updating continuously (`0..N`, `Connecting`, `Unavailable`, or `Stale`). Separate from historical branch-wide baselines.
+* **Live Inside.** Displays crossing-derived confirmed vault occupancy alongside observed **Inside ROI** counts and raises a discrepancy warning when they disagree.
+* **Dashboard Views.** Only connected (`Live`) cameras appear in the equal-split preview grid. Normal previews show person detection boxes only; double-click opens fullscreen with full diagnostic details (ROIs, track IDs, face/ID card boxes, RFID & dwell status). Lower left tabs show **Live Activity**, **Entry & Exit Snaps**, and **Face & ID Card Snaps**; the lower right shows each independent person's workflow steps (`Pending` -> `Done` / `Unavailable` + completion timestamp).
+* **Session History.** Displays `Session ID`, `Start date`, `Start time`, `End date`, `End time`, `Duration`, `Entry count`, `Exit count`, `Peak vault occupancy`, `Session status`, `Violation count`, and `Report availability`, with local timezone formatting, date filtering, timeline/snapshot/visit drill-down, and PDF export.
 
 ## Recorded-video testing
 
@@ -146,7 +152,7 @@ VaultGuardAI/
   storage/    sessions/  reports/  video-tests/  vault.sqlite3  (created as needed)
   logs/       vault.log  (rotating)
   docs/       dashboard.png  VALIDATION.md  SETTINGS.md  prompt.txt
-  releases/   VaultGuardAI-V1.0.zip
+  releases/   VaultGuardAI.zip
   tests/      pytest fixtures, component and end-to-end checks
 ```
 

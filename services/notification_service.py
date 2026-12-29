@@ -20,5 +20,8 @@ class NotificationService(QObject):
                 self.window.buttons[5].setText("  Alerts    •")
             else:
                 self.window.alerts.refresh()
-        if session and session["status"] != "ACTIVE" and self.window.stack.currentIndex() == 1:
+        if self.window.stack.currentIndex() == 2:
+            if hasattr(self.window, "monitoring_history"):
+                self.window.monitoring_history.refresh()
+        elif session and session.get("status") != "ACTIVE" and self.window.stack.currentIndex() == 1:
             self.window.history.refresh()

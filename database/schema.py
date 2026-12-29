@@ -110,6 +110,29 @@ CREATE INDEX recording_session ON recordings(session_id);
 """)
 
 
+MIGRATIONS.append("""
+CREATE TABLE monitoring_sessions(
+    id TEXT PRIMARY KEY,
+    start TEXT NOT NULL,
+    end TEXT,
+    duration REAL,
+    entries INTEGER NOT NULL DEFAULT 0,
+    exits INTEGER NOT NULL DEFAULT 0,
+    peak_occupancy INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL,
+    violations INTEGER NOT NULL DEFAULT 0,
+    report TEXT
+);
+CREATE INDEX monitoring_sessions_start ON monitoring_sessions(start DESC);
+CREATE TABLE monitoring_session_links(
+    session_id TEXT NOT NULL REFERENCES monitoring_sessions(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL,
+    record_id TEXT NOT NULL,
+    PRIMARY KEY(session_id, kind, record_id)
+);
+""")
+
+
 def migrate(conn):
     version = conn.execute("PRAGMA user_version").fetchone()[0]
     if version > len(MIGRATIONS):

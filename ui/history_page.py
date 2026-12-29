@@ -14,7 +14,8 @@ from PySide6.QtWidgets import (
 def timestamp(value, short=False):
     if not value:
         return "—"
-    return datetime.fromisoformat(value).strftime("%H:%M:%S" if short else "%d %b %Y  %H:%M:%S")
+    dt = datetime.fromisoformat(value).astimezone()
+    return dt.strftime("%H:%M:%S" if short else "%d %b %Y  %H:%M:%S")
 
 
 def duration(seconds):
@@ -88,11 +89,13 @@ class Rows(QAbstractTableModel):
             if role == Qt.ItemDataRole.ToolTipRole:
                 return "Open evidence image"
             if role == Qt.ItemDataRole.DisplayRole:
-                when = row.get(key.removesuffix("_path") + "_time")
+                when = row.get(key.removesuffix("_path") + "_time") or row.get("time")
                 return "View  " + timestamp(when, True) if when else "View image"
         if role in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.ToolTipRole):
             if style == "time":
                 return timestamp(value)
+            if style == "duration":
+                return duration(value) if value is not None else "—"
             if style == "stay":
                 if value is not None and row.get("reliable"):
                     return duration(value)
@@ -390,5 +393,209 @@ class HistoryPage(QWidget):
             QMessageBox.information(self, "Session details", "This session is no longer available.")
             return
         dialog = SessionDetails(session, self.open_evidence, self)
+        dialog.exec()
+        dialog.deleteLater()
+
+
+class MonitoringSessionDetails(QDialog):
+    def __init__(self, details, open_evidence, export_pdf, parent):
+        super().__init__(parent)
+        self.setWindowTitle("Monitoring session details")
+        self.resize(1040, 620)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(22, 20, 22, 20)
+        layout.setSpacing(12)
+        s = details["session"]
+        layout.addWidget(label_text(s["id"], "title"))
+        dur_text = duration(s["duration"]) if s.get("duration") is not None else "Active"
+        report_path = s.get("report")
+        from pathlib import Path
+        has_report = bool(report_path and Path(report_path).is_file())
+        meta = (
+            f"Start: {timestamp(s.get('start'))}   •   End: {timestamp(s.get('end'))}   •   "
+            f"Duration: {dur_text}   •   Status: {s.get('status')}"
+        )
+        summary = (
+            f"Entries: {s.get('entries', 0)}   •   Exits: {s.get('exits', 0)}   •   "
+            f"Peak occupancy: {s.get('peak_occupancy', 0)}   •   "
+            f"Violations: {s.get('violations', 0)}   •   "
+            f"Report: {'Available' if has_report else 'Not generated'}"
+        )
+        layout.addWidget(label_text(meta))
+        layout.addWidget(label_text(summary, "summary"))
+        tabs = QTabWidget()
+        layout.addWidget(tabs, 1)
+        sections = (
+            ("Timeline", details["events"], [
+                ("Time", "time", 172, "time"), ("Camera", "camera_id", 100, ""),
+                ("Journey", "journey_id", 150, ""), ("Event", "event", 160, ""),
+                ("Details", "payload", 0, ""),
+            ]),
+            ("Snapshots", details["snapshots"], [
+                ("Time", "time", 172, "time"), ("Kind", "kind", 100, ""),
+                ("Journey", "journey_id", 150, ""), ("Visit", "visit_id", 150, ""),
+                ("Snapshot", "path", 0, "link"),
+            ]),
+            ("Visits", details["visits"], [
+                ("Visit ID", "id", 150, ""), ("Journey", "journey_id", 145, ""),
+                ("Zone", "zone_id", 100, ""), ("Entry", "entry", 164, "time"),
+                ("Exit", "exit", 164, "time"), ("Dwell", "dwell", 86, "duration"),
+                ("Status", "status", 118, "status"), ("Compliance", "compliance", 136, "status"),
+            ]),
+            ("Violations", details["violations"], [
+                ("Time", "time", 172, "time"), ("Rule", "rule_id", 140, ""),
+                ("Camera", "camera_id", 100, ""), ("Expected", "expected", 170, ""),
+                ("Actual", "actual", 170, ""), ("Status", "status", 118, "status"),
+            ]),
+        )
+        for title, rows, columns in sections:
+            table = RecordsTable(columns, "No records recorded in this monitoring session.", open_evidence)
+            table.display(rows)
+            tabs.addTab(table, f"{title}  ({len(rows)})")
+        footer = QHBoxLayout()
+        if has_report:
+            open_btn = QPushButton("Open PDF Report")
+            def _open_pdf():
+                from PySide6.QtCore import QUrl
+                from PySide6.QtGui import QDesktopServices
+                QDesktopServices.openUrl(QUrl.fromLocalFile(str(Path(report_path).resolve())))
+            open_btn.clicked.connect(_open_pdf)
+            footer.addWidget(open_btn)
+        pdf_btn = QPushButton("Export PDF Report")
+        pdf_btn.clicked.connect(lambda: export_pdf(s["id"]))
+        footer.addWidget(pdf_btn)
+        footer.addStretch()
+        close = QPushButton("Close")
+        close.clicked.connect(self.accept)
+        footer.addWidget(close)
+        layout.addLayout(footer)
+
+
+class MonitoringHistoryPage(QWidget):
+    def __init__(self, db, open_evidence, export_pdf):
+        super().__init__()
+        self.db = db
+        self.open_evidence = open_evidence
+        self.export_pdf = export_pdf
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(16)
+        header = QHBoxLayout()
+        header.addWidget(label_text("Session history", "title"))
+        header.addStretch()
+        self.pdf = QPushButton("Export PDF")
+        self.open_pdf_btn = QPushButton("Open Report")
+        self.details = QPushButton("View details", objectName="primary")
+        for button in (self.open_pdf_btn, self.pdf, self.details):
+            header.addWidget(button)
+        layout.addLayout(header)
+        body = card(layout)
+        bar = QHBoxLayout()
+        self.search = QLineEdit(placeholderText="Search session ID")
+        self.search.setClearButtonEnabled(True)
+        self.start = DateFilter("Start date")
+        self.end = DateFilter("End date")
+        self.status = filters("All statuses", "ACTIVE", "COMPLETED", "INTERRUPTED")
+        reset = QPushButton("Reset")
+        bar.addWidget(self.search, 1)
+        bar.addWidget(label_text("From"))
+        bar.addWidget(self.start)
+        bar.addWidget(label_text("Through"))
+        bar.addWidget(self.end)
+        bar.addWidget(self.status)
+        bar.addWidget(reset)
+        body.addLayout(bar)
+        self.table = RecordsTable([
+            ("Session ID", "id", 155, ""),
+            ("Start date", "start_date", 96, ""),
+            ("Start time", "start_time", 84, ""),
+            ("End date", "end_date", 96, ""),
+            ("End time", "end_time", 84, ""),
+            ("Duration", "duration_seconds", 84, "duration"),
+            ("Entry count", "entries", 88, ""),
+            ("Exit count", "exits", 82, ""),
+            ("Peak vault occupancy", "peak_occupancy", 136, ""),
+            ("Session status", "status", 118, "status"),
+            ("Violation count", "violations", 104, ""),
+            ("Report availability", "report_available", 122, ""),
+        ], "No monitoring sessions match the current filters.")
+        body.addWidget(self.table, 1)
+        footer = QHBoxLayout()
+        self.total = label_text("")
+        footer.addWidget(self.total)
+        footer.addStretch()
+        refresh = QPushButton("Refresh")
+        footer.addWidget(refresh)
+        body.addLayout(footer)
+        self.delay = QTimer(self, singleShot=True, interval=200)
+        self.delay.timeout.connect(self.refresh)
+        for signal in (self.search.textChanged, self.start.dateChanged, self.end.dateChanged, self.status.currentIndexChanged):
+            signal.connect(self._defer)
+        self.search.returnPressed.connect(self.refresh)
+        self.table.doubleClicked.connect(self.show_details)
+        self.details.clicked.connect(self.show_details)
+        self.pdf.clicked.connect(lambda: self._export_selected())
+        self.open_pdf_btn.clicked.connect(lambda: self._open_selected_report())
+        reset.clicked.connect(self.reset)
+        refresh.clicked.connect(self.refresh)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.refresh()
+
+    def _defer(self):
+        for button in (self.open_pdf_btn, self.pdf, self.details):
+            button.setEnabled(False)
+        self.delay.start()
+
+    def reset(self):
+        self.search.clear()
+        self.start.reset()
+        self.end.reset()
+        self.status.setCurrentIndex(0)
+        self.refresh()
+
+    def refresh(self):
+        self.delay.stop()
+        status_val = self.status.currentText() if self.status.currentIndex() else ""
+        start, end = self.start.value(), self.end.value()
+        if end and start > end:
+            rows = []
+            self.total.setText("The end date must be on or after the start date.")
+        else:
+            rows = self.db.monitoring_history(self.search.text().strip(), start, end, status_val)
+            self.total.setText(f"{len(rows):,} monitoring session" + ("" if len(rows) == 1 else "s"))
+        self.table.display(rows)
+        for button in (self.open_pdf_btn, self.pdf, self.details):
+            button.setEnabled(bool(rows))
+
+    def _export_selected(self):
+        record = self.table.current_record()
+        if record:
+            self.export_pdf(record["id"])
+
+    def _open_selected_report(self):
+        record = self.table.current_record()
+        if not record:
+            return
+        from pathlib import Path
+        report = record.get("report")
+        if report and Path(report).is_file():
+            from PySide6.QtCore import QUrl
+            from PySide6.QtGui import QDesktopServices
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(Path(report).resolve())))
+        else:
+            QMessageBox.information(self, "Report unavailable", "No PDF report file has been generated for this session yet. Click Export PDF to generate one.")
+
+    def show_details(self):
+        record = self.table.current_record()
+        if not record:
+            return
+        details = self.db.get_monitoring_session(record["id"])
+        if details is None:
+            self.refresh()
+            QMessageBox.information(self, "Session details", "This session is no longer available.")
+            return
+        dialog = MonitoringSessionDetails(details, self.open_evidence, self.export_pdf, self)
         dialog.exec()
         dialog.deleteLater()

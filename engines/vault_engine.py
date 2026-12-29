@@ -1,10 +1,12 @@
 """Debounced doorway observations and fresh empty-room confirmation."""
+from config import default_config
 from engines.crossing_engine import CrossingEngine, in_vault
 
 
 class VaultEngine:
     def __init__(self, cfg):
-        self.roi = cfg["roi"]["vault"]
+        roi = cfg["roi"].get("vault")
+        self.roi = roi if (isinstance(roi, dict) and "line" in roi) else default_config()["roi"]["vault"]
         self.crossings = CrossingEngine(cfg)
         self.required = cfg["system"]["empty_seconds"]
         self.max_gap = max(1.0, 2.5 / cfg["system"]["inference_fps"])

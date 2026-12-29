@@ -10,9 +10,11 @@ from time import monotonic
 import numpy as np
 from PySide6.QtCore import QThread, Signal
 
+from config import default_config
 from inference.person_detector import PersonDetector
 from inference.person_tracker import PersonTracker
 from inference.id_card_detector import IDCardDetector
+from inference.card_candidate import CardCandidateDetector
 from inference.face_detector import FaceDetector
 from inference.door_detector import DoorDetector
 from engines.entrance_engine import EntranceEngine, center, contains
@@ -31,6 +33,7 @@ class Observation:
     valid: bool = True
     card_available: bool = False
     face_available: bool = False
+    candidates: list = field(default_factory=list)
 
 
 class InferenceWorker(QThread):
@@ -50,6 +53,9 @@ class InferenceWorker(QThread):
         self.captured = {}
         self.camera_metrics={}
         self.camera_samples={}
+        self.card_candidates = CardCandidateDetector(
+            cfg.get('card_capture', {}),
+            [str(self.root / path) for path in cfg.get('card_capture', {}).get('references', [])])
         self.lost = {name: Event() for name in cfg["cameras"]}
         self.setObjectName("cpu-inference")
 
@@ -58,6 +64,9 @@ class InferenceWorker(QThread):
                               ("face", FaceDetector), ("door", DoorDetector)):
             if self.stopping.is_set():
                 return
+            if name == 'id_card' and self.cfg.get('_phase2'):
+                self.model_status.emit(name, 'OpenCV candidates')
+                continue
             try:
                 model = factory(self.root, self.cfg)
                 if model.status == "Loaded":
@@ -130,7 +139,7 @@ class InferenceWorker(QThread):
                 else:
                     obs.cards = self.detect('id_card', obs.frame) or []
                     obs.faces = self.detect('face', obs.frame) or []
-                obs.card_available = 'id_card' in self.models
+                obs.card_available = bool(self.card_candidates or 'id_card' in self.models)
                 obs.face_available = 'face' in self.models
         return observations
 
@@ -150,14 +159,21 @@ class InferenceWorker(QThread):
             x1=max(0,int(min(p[0] for p in region)*width));x2=min(width,int(max(p[0] for p in region)*width))
             y1=max(0,int(min(p[1] for p in region)*height));y2=min(height,int(max(p[1] for p in region)*height))
             if x2>x1 and y2>y1:
-                for card in self.detect('id_card',obs.frame[y1:y2,x1:x2]) or []:
-                    obs.cards.append((card[0]+x1,card[1]+y1,card[2]+x1,card[3]+y1,*card[4:]))
+                for person in obs.tracks.values():
+                    px=(person[0]+person[2])/2/width
+                    py=(person[1]+person[3])/2/height
+                    if not contains(region,(px,py)):
+                        continue
+                    for candidate in self.card_candidates.detect(obs.frame, person, obs.faces):
+                        obs.candidates.append(candidate)
+                        obs.cards.append(candidate['box'])
 
     def presentation(self, obs):
         shape = obs.frame.shape
         obs.confirmed = self.entrance.observe(obs.time, obs.tracks, shape)
         obs.tracks = self.entrance.visible.copy()
-        zone = self.cfg["roi"]["entrance"]["presentation"]
+        roi = self.cfg["roi"].get("entrance")
+        zone = (roi if isinstance(roi, dict) and "presentation" in roi else default_config()["roi"]["entrance"])["presentation"]
         needed = set()
         for pid, box in obs.confirmed.items():
             if contains(zone, center(box, shape)):
@@ -170,10 +186,12 @@ class InferenceWorker(QThread):
 
     def show_tracks(self, observations):
         for name, obs in observations.items():
-            boxes = [(*box, f'{name}:{key}') for key, box in obs.tracks.items()]
-            if not self.cfg.get('_phase2') or self.cfg['system']['developer_mode']:
-                boxes.extend((*card[:4], 'ID card') for card in obs.cards)
-                boxes.extend((*face[:4], 'Face') for face in obs.faces)
+            boxes = [(*box, f'{name}:{key}', 'person') for key, box in obs.tracks.items()]
+            if obs.candidates:
+                boxes.extend((*candidate['box'][:4], candidate['status'], 'card') for candidate in obs.candidates)
+            else:
+                boxes.extend((*card[:4], 'ID card', 'card') for card in obs.cards)
+            boxes.extend((*face[:4], 'Face', 'face') for face in obs.faces)
             self.overlays.emit(name, boxes)
 
     def run(self):

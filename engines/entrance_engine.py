@@ -6,6 +6,8 @@ from math import dist, isfinite
 import cv2
 import numpy as np
 
+from config import default_config
+
 
 def contains(polygon, point):
     """A point on the boundary is inside, including the edge of an ignored area."""
@@ -37,7 +39,7 @@ class _Candidate:
 
 class EntranceEngine:
     def __init__(self, cfg):
-        self.roi = cfg["roi"]["entrance"]
+        self.roi = cfg["roi"].get("entrance") or default_config()["roi"]["entrance"]
         self.confirm = cfg["system"]["confirmation_seconds"]
         self.loss = cfg["system"]["track_loss_seconds"]
         self.miss_tolerance = min(self.loss, max(0.4, 2.5 / cfg["system"]["inference_fps"]))

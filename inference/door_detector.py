@@ -2,6 +2,7 @@
 import cv2
 import numpy as np
 
+from config import default_config
 from .person_detector import YoloDetector
 
 
@@ -17,9 +18,11 @@ class DoorDetector(YoloDetector):
         if self.model is not None and set(self.classes.values()) != {"open", "closed"}:
             self.status = "Invalid"
             self.model = None
-        roi = cfg["roi"]["vault"]
+        roi = cfg["roi"].get("vault")
+        if not isinstance(roi, dict) or "door" not in roi:
+            roi = default_config()["roi"]["vault"]
         self.polygon = np.asarray(roi["door"], dtype=np.float32)
-        self.ignored = [np.asarray(region, dtype=np.float32) for region in roi["ignored"]]
+        self.ignored = [np.asarray(region, dtype=np.float32) for region in roi.get("ignored", [])]
 
     def detect(self, frame):
         if self.model is None:

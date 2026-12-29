@@ -14,6 +14,7 @@ from services.enterprise_runtime import EnterpriseRuntime
 class Runtime(QObject):
     def __init__(self, root, cfg, db, window):
         super().__init__(window)
+        self.root = root
         self.cfg = deepcopy(cfg)
         self.started=False
         self.closed=False
@@ -31,11 +32,7 @@ class Runtime(QObject):
         self.exports.failed.connect(window.fault)
         self.exports.saved.connect(self.export_done)
         window.export_requested.connect(self.exports.requested)
-        self.inference = InferenceWorker(root, self.cfg, self.cameras, self.sessions)
-        self.inference.model_status.connect(window.set_model)
-        self.inference.overlays.connect(self.overlay)
-        self.inference.failure.connect(window.fault)
-        self.inference.performance.connect(self.measured)
+        self.inference = self._new_inference()
         self.sampling = self.cfg["system"]["developer_mode"]
         self.sample_time = monotonic()
         self.last_inference = None
@@ -52,18 +49,62 @@ class Runtime(QObject):
         self.timer.timeout.connect(self.render)
         self.enterprise = EnterpriseRuntime(self)
 
+    def _new_inference(self):
+        worker = InferenceWorker(self.root, self.cfg, self.cameras, self.sessions)
+        worker.model_status.connect(self.window.set_model)
+        worker.overlays.connect(self.overlay)
+        worker.failure.connect(self.window.fault)
+        worker.performance.connect(self.measured)
+        return worker
+
     def start(self):
         if self.closed:
             self.window.restart_requested.emit()
             return
-        if self.started:return
-        self.started=True
+        if self.started:
+            return
+        self.started = True
         self.window.start_button.setEnabled(False)
         self.window.stop_button.setEnabled(True)
         self.exports.resume()
+        if self.inference.stopping.is_set() or self.inference.isFinished():
+            self.inference = self._new_inference()
+        if self.cfg.get('_phase2'):
+            self.sessions.start_monitoring()
+            from datetime import datetime
+            now = datetime.now().astimezone()
+            for name, st in list(self.window.camera_states.items()):
+                if st in ('Live', 'Connecting', 'Offline', 'Disabled', 'Ended', 'Disconnected'):
+                    self.enterprise.submit(self.sessions.person_monitor.health, name, st, now)
         self.cameras.start()
         self.inference.start()
         self.timer.start()
+
+    def stop_monitoring(self):
+        if self.closed or not self.started:
+            return
+        self.started = False
+        self.window.start_button.setEnabled(False)
+        self.window.stop_button.setEnabled(False)
+        self.timer.stop()
+        self.overlays.clear()
+        self.shown.clear()
+        self.labels.clear()
+        self.inference.stop()
+        self.cameras.stop()
+        for name in self.cameras.cameras:
+            self.window.clear_frame(name)
+            if self.cameras.cameras[name].get('type') != 'disabled':
+                self.window.set_camera(name, 'Stopped', 'Monitoring stopped')
+        if self.cfg.get('_phase2'):
+            self.sessions.stop_monitoring()
+            from services.phase2_reports import automatic
+            if self.enterprise.automatic_future is None or self.enterprise.automatic_future.done():
+                self.enterprise.automatic_future = self.enterprise.reports.submit(automatic, self.db)
+        self.window.start_button.setText('Start Monitoring')
+        self.window.start_button.setEnabled(True)
+        if hasattr(self.window, 'refresh_sessions'):
+            self.window.refresh_sessions()
 
     def ensure_preview(self):
         if not self.closed and not self.timer.isActive():
@@ -120,7 +161,7 @@ class Runtime(QObject):
             latest = self.cameras.latest(name)
             if latest is not None and self.shown.get(name) != latest[0]:
                 self.shown[name] = latest[0]
-                boxes = [(*b[:4], self.labels.get(b[4], b[4])) for b in self.overlays.get(name, [])]
+                boxes = [(*b[:4], self.labels.get(b[4], b[4]), *b[5:]) for b in self.overlays.get(name, [])]
                 self.window.set_frame(name, latest[2], boxes)
                 regions = self.window.enterprise.regions
                 if regions.isVisible() and regions.camera.currentText() == name:
@@ -133,12 +174,13 @@ class Runtime(QObject):
     def stop(self):
         if self.closed:return
         self.closed=True
+        self.started=False
         self.window.start_button.setEnabled(True)
         self.window.start_button.setText('Restart Monitoring')
         self.window.stop_button.setEnabled(False)
         self.timer.stop()
         self.enterprise.stop()
         self.inference.stop()
-        self.cameras.stop()
+        self.cameras.shutdown()
         self.sessions.stop()
         self.exports.stop()

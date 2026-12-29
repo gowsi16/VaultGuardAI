@@ -6,10 +6,10 @@ The checked installation uses the following factory values. Saving changes in th
 
 | Page | Available actions |
 | --- | --- |
-| Live Monitoring | See both feeds, temporary IDs, counts, elapsed times, current instructions, person captures and the activity timeline. Toggle overlays, expand either feed, show or hide thumbnails and open evidence. |
-| Session History | Search by session ID, filter by dates, result, status and alerts, open details and images, export the selected session to PDF or filtered rows to CSV. |
+| Live Monitoring | View connected cameras only in an equal-split grid (person boxes on normal preview; double-click for fullscreen diagnostics), Live Outside ROI count, Live Inside crossing vs ROI count, session Entry/Exit counters, Dwell Time, Live Activity, Entry & Exit Snaps, Face & ID Card Snaps, and independent per-person workflow status. |
+| Session History | View Monitoring Sessions (12 columns in local timezone), Combined Sessions, Individual Visits, and Legacy Sessions; filter by session ID, date range and status; inspect timeline, snapshots, visits and violations; generate and open PDF audit reports. |
 | Alerts | Search session IDs, messages and notes. Filter by status and review details. |
-| Camera Configuration | Configure the sources independently, enable synchronized playback, draw zones and reverse the crossing direction. |
+| Camera Configuration | Configure RTSP URLs per camera (Show/Hide, OS credential storage), Test Connection, Connect, Disconnect, Save, Remove Camera, and draw Outside ROI, Doorway ROI, Inside ROI, Entry line, Exit line, Ignore ROI, and Reverse direction on live preview. |
 | AI Model Settings | Choose local weights, model thresholds, backend, capture quality and tracker parameters. |
 | System Settings | Set branch, device ID, overlays, performance display, timing, retention and crossing sensitivity. |
 | About | View the product version and scope. |

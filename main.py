@@ -67,7 +67,7 @@ def main():
             cfg = load_config(ROOT)
             db = Database(data_path(ROOT, cfg))
             from database.enterprise import EnterpriseStore
-            if not EnterpriseStore(db).configs('zones') and 'branch' not in cfg['cameras']:
+            if not (ROOT / "storage" / "settings.yaml").exists() and not EnterpriseStore(db).configs('zones') and 'branch' not in cfg['cameras']:
                 from copy import deepcopy
                 from config import default_config, save_config
                 cfg['cameras']['branch'] = deepcopy(default_config()['cameras']['entrance'])
@@ -82,7 +82,7 @@ def main():
             window.restart_requested.connect(lambda: app.exit(42))
             window.showMaximized()
             window.start_button.clicked.connect(runtime.start)
-            window.stop_button.clicked.connect(runtime.stop)
+            window.stop_button.clicked.connect(runtime.stop_monitoring)
             try:
                 result = app.exec()
             finally:

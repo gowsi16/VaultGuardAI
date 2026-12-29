@@ -130,6 +130,22 @@ class EnterpriseStore:
             db.execute('INSERT INTO audit_logs(time,action,reference) VALUES (?,?,?)',
                        (datetime.now().astimezone().isoformat(), 'CONFIG_SAVED', f'{actor}: configured_cameras'))
 
+    def remove_cameras(self, camera_ids, actor='local administrator'):
+        ids = [cid for cid in camera_ids if cid]
+        if not ids:
+            return
+        with self.db.connect() as db:
+            zones = {row[0]: json.loads(row[1]) for row in db.execute('SELECT id, config FROM zones').fetchall()}
+            for zone_id, zone_cfg in zones.items():
+                if zone_cfg.get('camera_id') in ids:
+                    zone_cfg['camera_id'] = ''
+                    db.execute('UPDATE zones SET config=? WHERE id=?', (self.json(zone_cfg), zone_id))
+            for cid in ids:
+                db.execute('DELETE FROM detection_regions WHERE camera_id=?', (cid,))
+                db.execute('DELETE FROM configured_cameras WHERE id=?', (cid,))
+            db.execute('INSERT INTO audit_logs(time,action,reference) VALUES (?,?,?)',
+                       (datetime.now().astimezone().isoformat(), 'CONFIG_SAVED', f'{actor}: removed_cameras:{",".join(sorted(ids))}'))
+
     def seed(self, cfg):
         if self.configs('zones'):
             return
@@ -140,8 +156,12 @@ class EnterpriseStore:
                 if not vault and rule['name'] in ('Maximum occupancy', 'Minimum occupancy', 'Unverified entry', 'Possible tailgating', 'Dwell exceeded'):
                     rule['enabled'] = False
                 self.save('rules', rule)
+        taken = set()
         for name in cfg['cameras']:
-            self.save('configured_cameras', dict(id=name, zone_id=name if name in ('vault', 'entrance', 'branch') else 'branch'))
+            zone_id = name if name in ('vault', 'entrance', 'branch') and name not in taken else next((z for z in ('entrance', 'vault', 'branch') if z not in taken), None)
+            if zone_id:
+                taken.add(zone_id)
+            self.save('configured_cameras', dict(id=name, zone_id=zone_id))
         for source, destination in [('branch', 'entrance'), ('entrance', 'vault'), ('vault', 'entrance'), ('entrance', 'branch')]:
             self.save('zone_transitions', dict(id=f'{source}-{destination}', source=source, destination=destination, minimum=0, maximum=60, allowed=True))
         self._seeding = False

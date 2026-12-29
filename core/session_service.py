@@ -51,12 +51,14 @@ class SessionService(QObject):
         return self.worker.submit(self._initialize).result()
 
     def _initialize(self):
-        self.person_monitor = PersonMonitor(self.cfg, self.journal.db, self.evidence)
-        self.person_monitor.action_event = self.action_event.emit
+        if not hasattr(self, 'person_monitor'):
+            self.person_monitor = PersonMonitor(self.cfg, self.journal.db, self.evidence)
+            self.person_monitor.action_event = self.action_event.emit
         if self.cfg.get('_phase2'):
             from services.operational_settings import load
             from services.recording import RecordingWorker
-            self.recording = RecordingWorker(self.journal.db,load(self.journal.db)['recording'],self.cfg['cameras'])
+            if not hasattr(self, 'recording') or not self.recording.thread.is_alive():
+                self.recording = RecordingWorker(self.journal.db, load(self.journal.db)['recording'], self.cfg['cameras'])
             self.changed.emit(self.person_monitor.snapshot(datetime.now().astimezone()))
             return 0
         self.manager = SessionManager(self.cfg, self.journal, self.evidence.save, self.finished.emit)
@@ -145,15 +147,52 @@ class SessionService(QObject):
             self.last_tick = monotonic()
         return state
 
+    def start_monitoring(self):
+        return self.worker.submit(self._start_monitoring).result()
+
+    def _start_monitoring(self):
+        if not hasattr(self, 'person_monitor'):
+            self.person_monitor = PersonMonitor(self.cfg, self.journal.db, self.evidence)
+            self.person_monitor.action_event = self.action_event.emit
+        if self.cfg.get('_phase2'):
+            from services.operational_settings import load
+            from services.recording import RecordingWorker
+            if not hasattr(self, 'recording') or not self.recording.thread.is_alive():
+                self.recording = RecordingWorker(self.journal.db, load(self.journal.db)['recording'], self.cfg['cameras'])
+            self.person_monitor.start_monitoring_session()
+            state = self.person_monitor.snapshot(datetime.now().astimezone())
+            self.changed.emit(state)
+            return state
+        return None
+
+    def stop_monitoring(self):
+        if hasattr(self, 'person_monitor'):
+            return self.worker.submit(self._stop_monitoring).result()
+        return None
+
+    def _stop_monitoring(self):
+        if self.cfg.get('_phase2') and hasattr(self, 'person_monitor'):
+            if hasattr(self, 'recording') and self.recording.thread.is_alive():
+                self.recording.close()
+            self.person_monitor.stop_monitoring_session()
+            state = self.person_monitor.snapshot(datetime.now().astimezone())
+            self.changed.emit(state)
+            return state
+        return None
+
     def stop(self):
         if self.cfg.get('_phase2') and hasattr(self, 'person_monitor'):
             def interrupt():
                 self.person_monitor.flush_evidence(wait=True)
-                if hasattr(self,'recording'):self.recording.close()
-                with self.journal.db.connect() as conn:
-                    conn.execute("UPDATE combined_sessions SET status='INTERRUPTED' WHERE end IS NULL")
-                    self.person_monitor._event(conn,None,'','',datetime.now().astimezone(),'monitoring_stopped',dict(reason='Physical occupancy and open visits preserved'))
-                    conn.execute('UPDATE occupancy_baselines SET known=0')
+                if hasattr(self, 'recording') and self.recording.thread.is_alive():
+                    self.recording.close()
+                if self.person_monitor.monitoring_session_id:
+                    self.person_monitor.stop_monitoring_session()
+                elif not self.person_monitor.monitoring_stopped:
+                    with self.journal.db.connect() as conn:
+                        conn.execute("UPDATE combined_sessions SET status='INTERRUPTED' WHERE end IS NULL")
+                        self.person_monitor._event(conn, None, '', '', datetime.now().astimezone(), 'monitoring_stopped', dict(reason='Physical occupancy and open visits preserved'))
+                        conn.execute('UPDATE occupancy_baselines SET known=0')
             self.worker.submit(interrupt).result()
         if self.replay and self.manager and self.manager.s:
             self.worker.submit(self.manager.interrupt_replay).result()

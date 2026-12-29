@@ -93,7 +93,7 @@ class CapturePanel(QFrame):
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.scroll.setMinimumHeight(60)
+        self.scroll.setMinimumHeight(48)
         content = QWidget()
         content.setStyleSheet("background:transparent;")
         self.cards = QVBoxLayout(content)

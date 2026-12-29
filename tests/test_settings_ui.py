@@ -8,7 +8,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QLineEdit, QPushButton
+from PySide6.QtWidgets import QApplication, QLabel, QLineEdit, QMessageBox, QPushButton
 
 from config import default_config, load_config, save_config
 from database.database_manager import Database
@@ -222,3 +222,49 @@ def test_duplicate_zone_selection_rejected(app):
     assert not saved
     assert page.error.isVisible() and "zone" in page.error.text().lower()
     page.close()
+
+
+def test_remove_camera_option_and_no_phase2_labels(app, tmp_path, monkeypatch):
+    from ui.main_window import MainWindow
+
+    cred_store = CredentialStore(tmp_path / "credentials")
+    monkeypatch.setattr("services.credentials.CredentialStore", lambda: cred_store)
+    monkeypatch.setattr(QMessageBox, "question", lambda *args: QMessageBox.No)
+
+    cfg = default_config()
+    cfg["cameras"]["vault"].update(type="rtsp", url=cred_store.save("vault", "rtsp://user:pass@127.0.0.1:554/v"))
+    db = Database(tmp_path / "storage")
+    window = MainWindow(tmp_path, cfg, db)
+    window.show()
+    try:
+        assert not any(
+            "PHASE 2" in lbl.text() or "V2.0" in lbl.text()
+            for lbl in window.findChildren(QLabel)
+        )
+        page = window.camera_page
+        window.navigate(8)
+        window.configuration.setCurrentWidget(page)
+        app.processEvents()
+        disconnected = []
+        page.disconnect_requested.connect(disconnected.append)
+
+        # Remove branch and vault cameras using per-camera Remove Camera button.
+        page.cameras["branch"].remove_button.click()
+        page.cameras["vault"].remove_button.click()
+        assert disconnected == ["branch", "vault"]
+        assert list(page.cameras) == ["entrance"]
+        assert len(page.tab_buttons) == 1
+
+        # Refuses to remove the last remaining camera.
+        page.cameras["entrance"].remove_button.click()
+        assert list(page.cameras) == ["entrance"]
+        assert page.error.isVisible() and "At least one camera" in page.error.text()
+
+        # Save persists deletion across reload and cleans up EnterpriseStore + CredentialStore.
+        page.cameras["entrance"].save_button.click()
+        reloaded = load_config(tmp_path)
+        assert list(reloaded["cameras"]) == ["entrance"]
+        assert [c["id"] for c in window.enterprise.store.configs("configured_cameras")] == ["entrance"]
+        assert not (tmp_path / "credentials" / "vault.dpapi").exists()
+    finally:
+        window.close()
