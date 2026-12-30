@@ -46,6 +46,7 @@ def project(person_id, events, *, evidence=(), face_available=True, card_availab
     card_candidate = any(record.get('journey_id') == person_id and
                          record.get('kind') == 'card_candidate' and record.get('path') for record in evidence)
     return [dict(key=key, name=name,
-                 status="Done" if key in done else "Unavailable" if unavailable.get(key) else
+                 status="Not Active" if key == 'rfid' and rfid_available == 'inactive' else
+                        "Done" if key in done else "Unavailable" if unavailable.get(key) else
                         "Incomplete" if key == 'card' and card_candidate else "Pending",
                  time=done.get(key)) for key, name in STEPS]

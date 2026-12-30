@@ -24,23 +24,23 @@ def duration(seconds):
 
 
 STATUS_COLORS = {
-    "#08765b": ("DONE", "COMPLIANT", "COMPLETED"),
-    "#1d4ed8": ("ACTIVE", "IN PROGRESS"),
-    "#b42336": ("NON-COMPLIANT", "FAILED", "ALERT"),
-    "#b45309": ("SKIPPED",),
-    "#7e3db1": ("REVIEW REQUIRED", "INTERRUPTED"),
+    "#52d4ad": ("DONE", "COMPLIANT", "COMPLETED"),
+    "#8fbaff": ("ACTIVE", "IN PROGRESS"),
+    "#ff8791": ("NON-COMPLIANT", "FAILED", "ALERT"),
+    "#f7c878": ("SKIPPED",),
+    "#c7a2ff": ("REVIEW REQUIRED", "INTERRUPTED"),
 }
 
 
 class StatusDelegate(QStyledItemDelegate):
     def paint(self, painter, option, index):
         value = index.data()
-        color = next((c for c, statuses in STATUS_COLORS.items() if value in statuses), "#65748a")
+        color = next((c for c, statuses in STATUS_COLORS.items() if value in statuses), "#a9bbcf")
         painter.save()
         painter.setClipRect(option.rect)
         if option.state & QStyle.StateFlag.State_Selected:
-            painter.fillRect(option.rect, QColor("#ecf3ff"))
-        painter.setPen(QColor("#edf1f7"))
+            painter.fillRect(option.rect, QColor("#2e537c"))
+        painter.setPen(QColor("#304258"))
         painter.drawLine(option.rect.bottomLeft(), option.rect.bottomRight())
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         font = QFont(option.font)
@@ -116,6 +116,7 @@ class RecordsTable(QTableView):
         self.empty = empty
         self.open_evidence = open_evidence
         self.setShowGrid(False)
+        self.setAlternatingRowColors(True)
         self.setWordWrap(False)
         self.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
@@ -133,13 +134,6 @@ class RecordsTable(QTableView):
                 header.setSectionResizeMode(index, QHeaderView.ResizeMode.Stretch)
             if style == "status":
                 self.setItemDelegateForColumn(index, StatusDelegate(self))
-        self.setStyleSheet("""
-            QTableView { border: 0; background: white; color: #253752; outline: 0;
-                         selection-background-color: #ecf3ff; selection-color: #1d4ed8; }
-            QTableView::item { border-bottom: 1px solid #edf1f7; padding-left: 6px; }
-            QHeaderView::section { background: #f6f8fc; color: #54647c; font-size: 12px;
-                                   font-weight: 600; border: 0; padding: 9px 8px; }
-        """)
         if open_evidence:
             self.setMouseTracking(True)
             self.entered.connect(self._hover)
@@ -413,7 +407,7 @@ class MonitoringSessionDetails(QDialog):
         has_report = bool(report_path and Path(report_path).is_file())
         meta = (
             f"Start: {timestamp(s.get('start'))}   •   End: {timestamp(s.get('end'))}   •   "
-            f"Duration: {dur_text}   •   Status: {s.get('status')}"
+            f"Duration: {dur_text}   •   Mode: {s.get('mode', 'Legacy Monitoring')}   •   Status: {s.get('status')}"
         )
         summary = (
             f"Entries: {s.get('entries', 0)}   •   Exits: {s.get('exits', 0)}   •   "
@@ -439,13 +433,18 @@ class MonitoringSessionDetails(QDialog):
             ("Visits", details["visits"], [
                 ("Visit ID", "id", 150, ""), ("Journey", "journey_id", 145, ""),
                 ("Zone", "zone_id", 100, ""), ("Entry", "entry", 164, "time"),
-                ("Exit", "exit", 164, "time"), ("Dwell", "dwell", 86, "duration"),
+                ("Exit", "exit", 164, "time"), ("Dwell Time", "dwell", 100, "duration"),
                 ("Status", "status", 118, "status"), ("Compliance", "compliance", 136, "status"),
             ]),
             ("Violations", details["violations"], [
                 ("Time", "time", 172, "time"), ("Rule", "rule_id", 140, ""),
                 ("Camera", "camera_id", 100, ""), ("Expected", "expected", 170, ""),
                 ("Actual", "actual", 170, ""), ("Status", "status", 118, "status"),
+            ]),
+            ("RFID Reads", details.get("reads", []), [
+                ("Time", "time", 172, "time"), ("Reader", "reader_id", 130, ""),
+                ("TID / EPC", "uid", 180, ""), ("Status", "status", 150, ""),
+                ("Details", "payload", 0, ""),
             ]),
         )
         for title, rows, columns in sections:
@@ -496,6 +495,7 @@ class MonitoringHistoryPage(QWidget):
         self.start = DateFilter("Start date")
         self.end = DateFilter("End date")
         self.status = filters("All statuses", "ACTIVE", "COMPLETED", "INTERRUPTED")
+        self.mode = filters("All modes", "Unified Monitoring", "Camera Monitoring", "RFID Monitoring", "Legacy Monitoring")
         reset = QPushButton("Reset")
         bar.addWidget(self.search, 1)
         bar.addWidget(label_text("From"))
@@ -503,10 +503,12 @@ class MonitoringHistoryPage(QWidget):
         bar.addWidget(label_text("Through"))
         bar.addWidget(self.end)
         bar.addWidget(self.status)
+        bar.addWidget(self.mode)
         bar.addWidget(reset)
         body.addLayout(bar)
         self.table = RecordsTable([
             ("Session ID", "id", 155, ""),
+            ("Monitoring mode", "mode", 150, ""),
             ("Start date", "start_date", 96, ""),
             ("Start time", "start_time", 84, ""),
             ("End date", "end_date", 96, ""),
@@ -529,7 +531,8 @@ class MonitoringHistoryPage(QWidget):
         body.addLayout(footer)
         self.delay = QTimer(self, singleShot=True, interval=200)
         self.delay.timeout.connect(self.refresh)
-        for signal in (self.search.textChanged, self.start.dateChanged, self.end.dateChanged, self.status.currentIndexChanged):
+        for signal in (self.search.textChanged, self.start.dateChanged, self.end.dateChanged,
+                       self.status.currentIndexChanged, self.mode.currentIndexChanged):
             signal.connect(self._defer)
         self.search.returnPressed.connect(self.refresh)
         self.table.doubleClicked.connect(self.show_details)
@@ -553,17 +556,19 @@ class MonitoringHistoryPage(QWidget):
         self.start.reset()
         self.end.reset()
         self.status.setCurrentIndex(0)
+        self.mode.setCurrentIndex(0)
         self.refresh()
 
     def refresh(self):
         self.delay.stop()
         status_val = self.status.currentText() if self.status.currentIndex() else ""
+        mode_val = self.mode.currentText() if self.mode.currentIndex() else ""
         start, end = self.start.value(), self.end.value()
         if end and start > end:
             rows = []
             self.total.setText("The end date must be on or after the start date.")
         else:
-            rows = self.db.monitoring_history(self.search.text().strip(), start, end, status_val)
+            rows = self.db.monitoring_history(self.search.text().strip(), start, end, status_val, mode_val)
             self.total.setText(f"{len(rows):,} monitoring session" + ("" if len(rows) == 1 else "s"))
         self.table.display(rows)
         for button in (self.open_pdf_btn, self.pdf, self.details):

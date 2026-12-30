@@ -1,5 +1,5 @@
 """Individual journeys and physical crossing ledger, owned by the session worker."""
-from datetime import datetime
+from datetime import datetime, timedelta
 import json
 from copy import deepcopy
 from collections import deque
@@ -11,6 +11,8 @@ from engines.crossing_engine import CrossingEngine
 from engines.entrance_engine import contains, center
 from engines.quality_engine import crop
 from engines.directional_lines import DirectionalLines
+from core.live_counts import category, aggregate
+from core.monitoring_modes import UNIFIED, CAMERA, RFID, uses_rfid
 
 
 class PersonMonitor:
@@ -36,6 +38,7 @@ class PersonMonitor:
         self.system_context={}
         self.next_storage_check=0
         self.monitoring_session_id=None
+        self.monitoring_mode = UNIFIED
         self.monitoring_start=None
         self.monitoring_stopped=False
         self.session_entries=0
@@ -130,10 +133,11 @@ class PersonMonitor:
             fallback = ['vault']
         return self._pick_source(explicit, fallback)
 
-    def start_monitoring_session(self, at=None):
+    def start_monitoring_session(self, at=None, mode=UNIFIED):
         at = (at or datetime.now().astimezone()).astimezone()
         if self.monitoring_session_id:
             return self.monitoring_session_id
+        self.monitoring_mode = mode
         self.monitoring_stopped = False
         self.session_entries = 0
         self.session_exits = 0
@@ -141,15 +145,14 @@ class PersonMonitor:
         self.session_events = []
         self.session_evidence = []
         self.tracks.clear()
-        self.camera_obs.clear()
-        self.observed_counts.clear()
+        # Live observations belong to cameras, not to the event session.
         self.startup_checked.clear()
         for crossing in self.crossings.values():
             crossing.reset()
         vault_zones = [z for z, v in self.zones.items() if v.get('zone_type') == 'vault_inside' or v.get('vault')]
         inside = max(0, sum(self.occupancy(z) for z in vault_zones))
         sid = self.db.next_monitoring_id(at)
-        self.db.start_monitoring_session(sid, at, inside)
+        self.db.start_monitoring_session(sid, at, inside if mode != RFID else 0, mode)
         self.monitoring_session_id = sid
         self.monitoring_start = at
         with self.db.connect() as conn:
@@ -164,11 +167,12 @@ class PersonMonitor:
             return None
         vault_zones = [z for z, v in self.zones.items() if v.get('zone_type') == 'vault_inside' or v.get('vault')]
         inside = max(0, sum(self.occupancy(z) for z in vault_zones))
-        status = 'INTERRUPTED' if inside > 0 else 'COMPLETED'
+        status = 'INTERRUPTED' if inside > 0 and self.monitoring_mode != RFID else 'COMPLETED'
         with self.db.connect() as conn:
             self._event(conn, None, '', '', at, 'monitoring_stopped', dict(session_id=sid, occupancy=inside))
-            conn.execute("UPDATE combined_sessions SET status='INTERRUPTED' WHERE end IS NULL")
-            conn.execute('UPDATE occupancy_baselines SET known=0')
+            if self.monitoring_mode != RFID:
+                conn.execute("UPDATE combined_sessions SET status='INTERRUPTED' WHERE end IS NULL")
+                conn.execute('UPDATE occupancy_baselines SET known=0')
         self.db.end_monitoring_session(sid, at, status)
         self.monitoring_session_id = None
         self.monitoring_start = None
@@ -191,7 +195,26 @@ class PersonMonitor:
 
     def system_condition(self,zone,camera,context,at,event='tick'):
         for rule in self.rules.evaluate(event,zone,camera,None,context,at):
+            if not self._rule_active(rule): continue
             self.violation(rule,dict(zone=zone,camera=camera,captured=set()),context,at)
+
+    def _rule_active(self, rule):
+        if not self.monitoring_session_id:
+            return True
+        rfid_fields = {'rfid_valid', 'unverified', 'credential_shortage', 'extra_credentials',
+                       'association_uncertain', 'presence_lost', 'rfid_outside_region',
+                       'multiple_cards', 'credential_reuse', 'coverage_uncertain', 'reader_offline',
+                       'incomplete_evidence'}
+        dependent = rule.get('trigger') in ('rfid_detected', 'rfid_missing', 'rfid_invalid', 'reader_disconnected') or any(
+            condition.get('field') in rfid_fields for condition in rule.get('conditions', []))
+        if self.monitoring_mode == CAMERA:
+            return not dependent
+        if self.monitoring_mode == UNIFIED and dependent and rule.get('trigger') != 'reader_disconnected':
+            zone = rule.get('zone_id')
+            relevant = [r for r in self.readers.values() if r.get('enabled', True) and
+                        (r.get('zone_id') == zone or any(a.get('zone_id') == zone for a in r.get('antennas', [])))]
+            return any(self.reader_online.get(r['id'], False) for r in relevant)
+        return True
 
     def _journey(self, camera, track, at):
         jid = 'J-' + self.store.uid()
@@ -296,6 +319,8 @@ class PersonMonitor:
             outside_poly = self._roi_polygon(camera, 'outside')
             if outside_poly is None and self.zones[zone].get('zone_type') == 'vault_entrance':
                 outside_poly = self._roi_polygon(camera, 'entrance') or self._roi_polygon(camera, 'detection')
+            if outside_poly is None and self.zones[zone].get('zone_type') == 'branch_entrance':
+                outside_poly = self._roi_polygon(camera, 'detection') or self._roi_polygon(camera, 'entrance')
             inside_poly = self._roi_polygon(camera, 'inside')
             outside_tracks = set()
             inside_tracks = set()
@@ -308,7 +333,11 @@ class PersonMonitor:
                     inside_tracks.add(str(raw))
                 elif self.zones[zone].get('zone_type') == 'vault_inside' and inside_poly is None and outside_poly is None:
                     inside_tracks.add(str(raw))
-                if outside_poly is not None and contains(outside_poly, pt) and not in_inside:
+                elif self.zones[zone].get('zone_type') != 'vault_inside' and outside_poly is None and inside_poly is None:
+                    outside_tracks.add(str(raw))
+                branch_area = self.zones[zone].get('zone_type') == 'branch_entrance'
+                if ((outside_poly is not None and contains(outside_poly, pt) and (branch_area or not in_inside))
+                        or (branch_area and in_inside)):
                     outside_tracks.add(str(raw))
             self.camera_obs[camera] = dict(valid=True, time=obs.time, outside_tracks=outside_tracks, inside_tracks=inside_tracks)
             self.observed_counts[zone] = len(inside_tracks) if self.zones[zone].get('zone_type') == 'vault_inside' else len(obs.tracks)
@@ -453,19 +482,37 @@ class PersonMonitor:
         for p in list(self.tracks.values()):
             if (at - p['seen']).total_seconds() > self.cfg['system']['track_loss_seconds']:
                 self.lose(p, at)
+            if (self.phase2 and self.monitoring_mode != CAMERA and p.get('scanning') and not p.get('credential') and not p.get('lost')
+                    and not p.get('missing_rfid_reported') and (at-p['arrived']).total_seconds() >= 5):
+                healthy = any(r.get('enabled', True) and self.reader_online.get(r['id'], False)
+                              for r in self.readers.values() if r['zone_id'] == p['zone'] or
+                              any(a.get('zone_id') == p['zone'] for a in r.get('antennas', [])))
+                if healthy:
+                    cutoff=(at-timedelta(seconds=5)).isoformat()
+                    with self.db.connect() as conn:
+                        observed=conn.execute("SELECT 1 FROM rfid_reads WHERE time>=? AND json_extract(payload,'$.zone')=? LIMIT 1",
+                                              (cutoff,p['zone'])).fetchone()
+                        if not observed:
+                            self._event(conn,p['id'],p['camera'],p['track'],at,'rfid_evidence_missing',
+                                        dict(zone=p['zone'],note='No RFID observation; association remains uncertain'))
+                    if not observed:
+                        self.evaluate('rfid_missing', p, at)
+                    p['missing_rfid_reported']=True
             self.evaluate('tick', p, at)
         # Completed/lost transient tracks are bounded; persistent history stays in SQLite.
         with self.db.connect() as conn:
             active_ids={r[0] for r in conn.execute('SELECT journey_id FROM visits WHERE exit IS NULL')}
         self.tracks = {k: p for k, p in self.tracks.items() if p['id'] in active_ids or not p['lost'] or (at-p['seen']).total_seconds() < 300}
-        if self.phase2:
+        if self.phase2 and self.monitoring_mode != CAMERA:
             lost_readers=[]
             with self.db.connect() as conn:
                 for reader, config in self.readers.items():
                     if not self.reader_online.get(reader):
                         continue
-                    for row in conn.execute("SELECT * FROM rfid_presence WHERE reader_id=? AND status='Present'", (reader,)).fetchall():
-                        if (at-datetime.fromisoformat(row['last_seen'])).total_seconds() > config.get('presence_timeout',15):
+                    for row in conn.execute("SELECT * FROM rfid_presence WHERE reader_id=? AND status IN ('Present','Uncertain')", (reader,)).fetchall():
+                        antenna_cfg = next((a for a in config.get('antennas', []) if str(a.get('port')) == str(row['antenna'])), {})
+                        timeout = antenna_cfg.get('presence_timeout', config.get('presence_timeout',15))
+                        if (at-datetime.fromisoformat(row['last_seen'])).total_seconds() > timeout:
                             conn.execute("UPDATE rfid_presence SET status='Presence lost' WHERE reader_id=? AND uid=?", (reader,row['uid']))
                             self._event(conn, None, '', '', at, 'rfid_presence_lost', dict(reader=reader,uid=row['uid'],reason='Tag no longer observed; movement or RF coverage may explain loss.'))
                             lost_readers.append((reader,config))
@@ -590,10 +637,17 @@ class PersonMonitor:
                     unverified=sum(not p['verified'] and not p['lost'] for p in self.tracks.values()),
                     violations=violations, people=people, events=events)
 
-    def reader_health(self, reader, online, at):
+    def reader_health(self, reader, online, at, session_owned=True):
         config = self.readers.get(reader)
         if not config: return
         self.reader_online[reader] = online
+        if not online:
+            with self.db.connect() as conn:
+                conn.execute("UPDATE rfid_presence SET status='Uncertain' WHERE reader_id=? AND status='Present'", (reader,))
+                if session_owned:
+                    self._event(conn, None, '', '', at, 'rfid_reader_disconnected', dict(reader=reader, coverage='uncertain'))
+        if not session_owned:
+            return
         if self.phase2:
             with self.db.connect() as conn:
                 conn.execute('INSERT INTO phase2_health_events VALUES (?,?,?,?,?,?)',
@@ -635,11 +689,53 @@ class PersonMonitor:
                 self.violation(rule, dict(id=source, zone=b['zone_id'], camera='', captured=set()), context, at)
         return 'Journeys merged with original camera track events retained; review remains required.'
 
-    def rfid(self, read):
+    def rfid(self, read, session_owned=True):
         reader = self.readers.get(read.reader_id)
         if not reader or not reader.get('enabled', True):
             raise ValueError('Reader is not configured or is disabled.')
-        zone, at = reader['zone_id'], read.time
+        antenna = next((a for a in reader.get('antennas', []) if str(a.get('port')) == read.antenna), {})
+        zone, at = antenna.get('zone_id') or reader['zone_id'], read.time
+        if not session_owned:
+            with self.db.connect() as conn:
+                conn.execute('INSERT INTO rfid_presence VALUES (?,?,?,?,1,?,?,?) ON CONFLICT(reader_id,uid) DO UPDATE SET '
+                    'last_seen=MAX(last_seen,excluded.last_seen),read_count=read_count+1,status=excluded.status,antenna=excluded.antenna,strength=excluded.strength',
+                    (read.reader_id,read.uid,at.isoformat(),at.isoformat(),'Present',read.antenna,read.strength))
+                conn.execute('INSERT INTO rfid_reads VALUES (?,?,?,?,?,?)',
+                             (self.store.uid(),read.reader_id,read.uid,at.isoformat(),'Standalone observed',
+                              self.store.json(dict(tid=read.tid,antenna=read.antenna,zone=zone,
+                                                   strength=read.strength,session_id=None))))
+            return 'Standalone observed'
+        if reader.get('type') in ('cf81x', 'sdk'):
+            # The vendor sample inventories TID. A sighting is evidence, never identity or occupancy.
+            newly_seen = False
+            with self.db.connect() as conn:
+                previous = conn.execute('SELECT status FROM rfid_presence WHERE reader_id=? AND uid=?',
+                                        (read.reader_id, read.uid)).fetchone()
+                conn.execute('INSERT INTO rfid_presence VALUES (?,?,?,?,1,?,?,?) ON CONFLICT(reader_id,uid) DO UPDATE SET '
+                    'last_seen=MAX(last_seen,excluded.last_seen),read_count=read_count+1,status=excluded.status,antenna=excluded.antenna,strength=excluded.strength',
+                    (read.reader_id,read.uid,at.isoformat(),at.isoformat(),'Present',read.antenna,read.strength))
+                payload = dict(tid=read.tid, epc='', antenna=read.antenna, zone=zone, strength=read.strength,
+                               session_id=self.monitoring_session_id, association='Uncertain')
+                read_id = self.store.uid()
+                conn.execute('INSERT INTO rfid_reads VALUES (?,?,?,?,?,?)',
+                             (read_id,read.reader_id,read.uid,at.isoformat(),'Observed',self.store.json(payload)))
+                if self.monitoring_session_id:
+                    conn.execute('INSERT OR IGNORE INTO monitoring_session_links VALUES (?,?,?)',
+                                 (self.monitoring_session_id, 'rfid', read_id))
+                if not previous or previous['status'] != 'Present':
+                    newly_seen = True
+                    self._event(conn,None,'','',at,'rfid_tag_detected',dict(reader=read.reader_id,uid=read.uid,zone=zone,antenna=read.antenna))
+            if newly_seen and self.zones.get(zone, {}).get('zone_type') == 'vault_inside':
+                camera_count = sum(p['zone'] == zone and not p['lost'] for p in self.tracks.values())
+                cutoff = (at-timedelta(seconds=float(antenna.get('presence_timeout',reader.get('presence_timeout',15))))).isoformat()
+                with self.db.connect() as conn:
+                    tag_count = conn.execute("SELECT COUNT(DISTINCT uid) FROM rfid_reads WHERE time>=? AND status='Observed' AND json_extract(payload,'$.zone')=?",
+                                             (cutoff,zone)).fetchone()[0]
+                    if tag_count != camera_count:
+                        self._event(conn,None,'','',at,'rfid_possible_count_mismatch',
+                                    dict(zone=zone,tags=tag_count,camera_persons=camera_count,
+                                         note='Possible evidence mismatch; RF overlap and missed reads require review'))
+            return 'Observed'
         if self.phase2 and read.simulated and not any(c['type']=='file' for c in self.cfg['cameras'].values()):
             raise ValueError('Simulated reads are restricted to isolated development databases.')
         with self.db.connect() as conn:
@@ -661,6 +757,7 @@ class PersonMonitor:
                       and (not reader.get('camera_id') or reader['camera_id'] == p['camera'])]
         with self.db.connect() as conn:
             payload = dict(antenna=read.antenna, strength=read.strength, simulated=read.simulated,
+                           session_id=self.monitoring_session_id,
                            authorization=self.store.credential(read.uid, zone, at)[0],
                            employee=employee['employee_id'] if employee else None,
                            employee_name=employee['name'] if employee else None)
@@ -682,14 +779,18 @@ class PersonMonitor:
                 for p in candidates:
                     p['association_uncertain']=True
                     conn.execute("UPDATE journeys SET verification='ASSOCIATION_UNCERTAIN',review=1,simulated=MAX(simulated,?) WHERE id=?", (read.simulated, p['id']))
+            read_id = self.store.uid()
             conn.execute('INSERT INTO rfid_reads VALUES (?,?,?,?,?,?)',
-                         (self.store.uid(), read.reader_id, read.uid, at.isoformat(), status, self.store.json(payload)))
+                         (read_id, read.reader_id, read.uid, at.isoformat(), status, self.store.json(payload)))
+            if self.monitoring_session_id:
+                conn.execute('INSERT OR IGNORE INTO monitoring_session_links VALUES (?,?,?)',
+                             (self.monitoring_session_id, 'rfid', read_id))
         for p in candidates:
             if status == 'Registered and authorized':
                 self.evaluate('rfid_detected', p, at)
             elif status in ('Unknown RFID', 'Revoked RFID', 'Expired RFID', 'Registered but unauthorized'):
                 self.evaluate('rfid_invalid', p, at)
-        if self.phase2:
+        if self.phase2 and self.monitoring_mode != RFID:
             context=dict(rfid_outside_region=not candidates,
                 multiple_cards=len(candidates)==1 and candidates[0]['credential'] not in (None,read.uid),
                 credential_reuse=bool(used and status=='Association uncertain'),
@@ -735,6 +836,7 @@ class PersonMonitor:
         context['credential_shortage'] = max(0, context['person_count'] - len(credentials))
         context['extra_credentials'] = max(0, len(credentials)-context['person_count'])
         for rule in self.rules.evaluate(event, p['zone'], p['camera'], p['id'], context, at):
+            if not self._rule_active(rule): continue
             self.violation(rule, p, context, at, visit['id'] if visit else None, frame)
 
     def _zone_obs_status(self, cam_ids, track_key, at):
@@ -759,6 +861,7 @@ class PersonMonitor:
     def snapshot(self, at):
         """Return live dashboard projection backed by real ROI observations and SQLite."""
         from core.workflow_steps import project
+        from core.visit_details import visit_details
         with self.db.connect() as conn:
             combined_row = conn.execute('SELECT * FROM combined_sessions ORDER BY rowid DESC LIMIT 1').fetchone()
             baselines = {r['zone_id']: r['known'] for r in conn.execute('SELECT * FROM occupancy_baselines')}
@@ -766,13 +869,19 @@ class PersonMonitor:
             if self.monitoring_session_id:
                 events = list(self.session_events[-50:])
                 evidence_rows = list(self.session_evidence)
+                visit_rows = [dict(r) for r in conn.execute(
+                    "SELECT v.* FROM visits v JOIN monitoring_session_links l "
+                    "ON l.record_id=v.id AND l.kind='visit' WHERE l.session_id=? ORDER BY v.entry",
+                    (self.monitoring_session_id,))]
             elif self.monitoring_stopped:
                 events = []
                 evidence_rows = []
+                visit_rows = []
             else:
                 events = [dict(r) for r in conn.execute('SELECT * FROM tracking_events ORDER BY rowid DESC LIMIT 50')]
                 events.reverse()
                 evidence_rows = [dict(r) for r in conn.execute('SELECT journey_id,visit_id,time,kind,path FROM evidence_records WHERE available=1 ORDER BY rowid DESC LIMIT 200')]
+                visit_rows = []
         vault_zones = [z for z, v in self.zones.items() if v.get('zone_type') == 'vault_inside']
         branch_zones = [z for z, v in self.zones.items() if v.get('zone_type') == 'branch_entrance']
         inside = max(0, sum(self.occupancy(z) for z in vault_zones))
@@ -780,9 +889,22 @@ class PersonMonitor:
         branch_known = bool(branch_zones) and all(baselines.get(z) for z in branch_zones)
         branch_occupancy = branch if branch_known else None
 
-        outside_status, live_outside = self._zone_obs_status(self._outside_sources(), 'outside_tracks', at)
-        inside_status, observed_inside = self._zone_obs_status(self._inside_sources(), 'inside_tracks', at)
-        inside_discrepancy = (observed_inside is not None and inside_status in ('Live', 'Stale') and observed_inside != inside)
+        camera_counts = {}
+        for camera, source in self.cfg['cameras'].items():
+            zone = self.cameras.get(camera)
+            kind = category(source, self.zones.get(zone, {}).get('zone_type'))
+            if kind == 'inside' and self.zones.get(zone, {}).get('zone_type') != 'vault_inside':
+                kind = 'exclude'
+            key = 'inside_tracks' if kind == 'inside' else 'outside_tracks'
+            status, value = self._zone_obs_status([camera], key, at)
+            camera_counts[camera] = dict(category=kind, count=value if status == 'Live' else 0, status=status,
+                                         required=source.get('type') != 'disabled' and kind != 'exclude',
+                                         name=source.get('name', camera),
+                                         area=source.get('zone_id') or zone or camera)
+        totals = aggregate(camera_counts)
+        outside_status, live_outside = totals['outside']['status'], totals['outside']['count']
+        inside_status, observed_inside = totals['inside']['status'], totals['inside']['count']
+        inside_discrepancy = inside_status == 'Live' and observed_inside != inside
 
         unsuccessful = ('missing', 'failed', 'lost', 'cancelled', 'unresolved', 'violation', 'unavailable', 'disconnected')
         evidence_by_journey = {r.get('journey_id'): r['path'] for r in evidence_rows if r.get('journey_id') and r.get('path')}
@@ -798,7 +920,7 @@ class PersonMonitor:
 
         if self.monitoring_session_id and self.monitoring_start:
             elapsed = max(0.0, (at.astimezone() - self.monitoring_start.astimezone()).total_seconds())
-            s = dict(id=self.monitoring_session_id, start=self.monitoring_start.isoformat(), end=None,
+            s = dict(id=self.monitoring_session_id, mode=self.monitoring_mode, start=self.monitoring_start.isoformat(), end=None,
                      entries=self.session_entries, exits=self.session_exits, status='ACTIVE',
                      persons=[], events=timeline)
         elif self.monitoring_stopped:
@@ -861,7 +983,9 @@ class PersonMonitor:
                 seen_journeys.append(p['id'])
         track_by_jid = {p['id']: p for p in self.tracks.values()}
         rfid_enabled = any(r.get('enabled', True) for r in self.readers.values())
-        rfid_ok = any(r.get('enabled', True) and self.reader_online.get(r['id'], True) for r in self.readers.values()) if rfid_enabled else True
+        rfid_ok = ('inactive' if self.monitoring_mode == CAMERA and self.monitoring_session_id else
+                   any(r.get('enabled', True) and self.reader_online.get(r['id'], False if self.monitoring_session_id else True)
+                       for r in self.readers.values()) if rfid_enabled else True)
         for idx, jid in enumerate(seen_journeys, start=1):
             tinfo = track_by_jid.get(jid, {})
             face_ok = tinfo.get('face_available') is not False
@@ -900,7 +1024,9 @@ class PersonMonitor:
             vault_visible=sum(self.observed_counts.get(z, 0) for z in vault_zones),
             instruction=instruction,
             workflow='STOPPED' if self.monitoring_stopped else 'ACTIVE',
-            live_inside=inside,
+            live_inside=observed_inside,
+            camera_counts=camera_counts,
+            count_totals=totals,
             observed_inside=observed_inside,
             inside_status=inside_status,
             inside_discrepancy=inside_discrepancy,
@@ -914,6 +1040,7 @@ class PersonMonitor:
             workflow_labels=workflow_labels,
             evidence_records=evidence_rows,
             entry_exit_snaps=entry_exit_snaps,
+            visit_details=visit_details(visit_rows, evidence_rows, events, at),
             face_card_snaps=face_card_snaps,
         )
 

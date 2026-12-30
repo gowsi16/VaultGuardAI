@@ -37,7 +37,7 @@ class AlertsPage(QWidget):
         body.addWidget(self.table, 1)
         self.notes = QPlainTextEdit(readOnly=True)
         self.notes.setMaximumHeight(100)
-        self.notes.setStyleSheet("QPlainTextEdit { background: #f6f8fc; border: 0; border-radius: 8px; padding: 8px; }")
+        self.notes.setStyleSheet("QPlainTextEdit { background: #172638; color:#dbe7f5; border: 1px solid #304258; border-radius: 8px; padding: 8px; }")
         body.addWidget(self.notes)
         refresh.clicked.connect(self.refresh)
         self.search.textChanged.connect(self._filter)

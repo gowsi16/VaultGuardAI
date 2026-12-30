@@ -76,6 +76,22 @@ class CameraManager(QObject):
             for samples in self.samples.values():
                 samples.clear()
 
+    def stop_owned(self, owned):
+        """Stop capture workers started by a monitoring session, retaining manual previews."""
+        with self.worker_lock:
+            selected = [worker for worker in self.workers if worker in owned]
+            for worker in selected:
+                worker.cancelled.set()
+                self.workers.remove(worker)
+        for worker in selected:
+            worker.wait()
+        names = {getattr(worker, 'name', None) for worker in selected}
+        with self.lock:
+            for name in names:
+                if name in self.frames:
+                    self.frames.pop(name, None)
+                    self.pending.discard(name)
+
     def connection(self, name, state, details):
         if state != "Live":
             with self.lock:

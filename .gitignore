@@ -17,3 +17,7 @@ models/**/*_openvino_model/
 .env
 releases/*.zip
 docs/prompt.txt
+
+rfid_bridge/vendor/
+rfid_sdk_reference/
+/RFID.zip

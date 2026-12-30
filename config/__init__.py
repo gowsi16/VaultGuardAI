@@ -330,7 +330,7 @@ def _validate_config(cfg):
     for name, camera in cfg['cameras'].items():
         if not re.fullmatch(r'[A-Za-z0-9_-]{1,80}', name):
             raise ValueError('Camera IDs require letters, numbers, underscores or hyphens.')
-        extra = {'ai_fps', 'timeout', 'auto_reconnect', 'name','substream_url','preview_resolution','inference_resolution','recording_fps','vertical_flip','zone_id'}
+        extra = {'ai_fps', 'timeout', 'auto_reconnect', 'name','substream_url','preview_resolution','inference_resolution','recording_fps','vertical_flip','zone_id','count_category'}
         _check_structure({k:v for k,v in reference['cameras']['entrance'].items() if k not in extra}, {k:v for k,v in camera.items() if k not in extra})
         if 'ai_fps' in camera:
             _range('AI FPS', camera['ai_fps'], 1, 60)
@@ -349,6 +349,8 @@ def _validate_config(cfg):
         if 'preview_resolution' in camera and camera['preview_resolution'] not in RESOLUTIONS:raise ValueError('Unsupported preview resolution.')
         if camera.get('zone_id'):
             _text('Zone ID', camera['zone_id'], 100)
+        if camera.get('count_category') is not None and camera['count_category'] not in ('inside', 'outside', 'exclude'):
+            raise ValueError('Invalid camera count category.')
     system = cfg["system"]
     if set(cfg["models"]) != {"person", "face", "id_card", "door"}:
         raise ValueError("Missing or unexpected AI model configuration.")

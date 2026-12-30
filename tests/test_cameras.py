@@ -191,7 +191,7 @@ def test_independent_connect_disconnect_and_live_preview_without_leaks(tmp_path,
     window = MainWindow(tmp_path, cfg, db)
     runtime = Runtime(tmp_path, cfg, db, window)
     window.show()
-    window.navigate(8)
+    window.navigate(3)
     window.configuration.setCurrentWidget(window.camera_page)
 
     opened_urls = []
@@ -240,7 +240,7 @@ def test_independent_connect_disconnect_and_live_preview_without_leaks(tmp_path,
 
         # Disconnect clears preview cleanly.
         entrance.disconnect_button.click()
-        wait_for(app, lambda: window.camera_states.get("entrance") == "Disconnected" and entrance.editor.canvas.image.isNull())
+        wait_for(app, lambda: window.camera_states.get("entrance") == "Offline" and entrance.editor.canvas.image.isNull())
         assert "Secret" not in caplog.text
     finally:
         runtime.stop()

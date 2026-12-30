@@ -45,7 +45,8 @@ class Viewport(QWidget):
             font = p.font()
             font.setPixelSize(12)
             p.setFont(font)
-            text = f"{self.source.visible} visible"
+            text = (f"{self.source.visible} ROI persons" if self.source.status.text().endswith('LIVE')
+                    else self.source.status.text().replace('●', '').strip())
             pill = QRect(12, self.height() - 37, p.fontMetrics().horizontalAdvance(text) + 44, 26)
             p.setPen(Qt.NoPen)
             p.setBrush(QColor(6, 18, 36, 175))
@@ -115,7 +116,7 @@ def _tool(symbol, tooltip):
     button.setCursor(Qt.PointingHandCursor)
     button.setStyleSheet("""
         QToolButton { border: 0; padding: 6px; background: transparent; border-radius: 6px; }
-        QToolButton:hover, QToolButton:checked { background: #eaf2ff; }
+        QToolButton:hover, QToolButton:checked { background: #25415e; }
     """)
     return button
 
@@ -182,7 +183,7 @@ class LiveCamera(QFrame):
                 "Disabled": "Camera disabled",
                 "Connecting": "Connecting to camera", "Ended": "End of recording"
             }.get(status, status)
-            fg, bg = ("#b4433d", "#fff0ed") if status == "Offline" else ("#52657a", "#edf2f8")
+            fg, bg = ("#fecaca", "#4b1d29") if status == "Offline" else ("#b8cbe3", "#26364c")
         self.status.setText("●  " + status.upper())
         self.status.setStyleSheet(f"color:{fg}; background:{bg}; border-radius:9px;"
                                   "font-size:10px; font-weight:700; padding:3px 9px;")

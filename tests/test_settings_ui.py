@@ -242,7 +242,7 @@ def test_remove_camera_option_and_no_phase2_labels(app, tmp_path, monkeypatch):
             for lbl in window.findChildren(QLabel)
         )
         page = window.camera_page
-        window.navigate(8)
+        window.navigate(3)
         window.configuration.setCurrentWidget(page)
         app.processEvents()
         disconnected = []

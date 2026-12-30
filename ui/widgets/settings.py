@@ -111,7 +111,7 @@ class SettingsPage(QWidget):
         header.addWidget(self.apply)
         layout.addLayout(header)
         self.error = QLabel()
-        self.error.setStyleSheet("color:#bc2941; background:#fff0f0; padding:10px; border-radius:6px")
+        self.error.setStyleSheet("color:#fecaca; background:#4b1d29; padding:10px; border-radius:6px")
         self.error.setWordWrap(True)
         self.error.setTextFormat(Qt.PlainText)
         self.error.hide()

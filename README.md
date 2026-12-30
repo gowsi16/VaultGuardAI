@@ -29,6 +29,8 @@ VaultGuardAI is a Python desktop application designed for banking vault monitori
 | Camera Monitoring | Computer vision and camera evidence |
 | RFID Monitoring | RFID inventory and tag presence |
 
+See [mode usage](docs/MONITORING_MODES.md) for detailed mode behavior.
+
 ---
 
 ## System Architecture
@@ -236,6 +238,8 @@ Calibrate the regions using the final camera position and resolution.
 ## RFID Setup
 
 Configure the reader using supported connection methods and map antenna observations to the appropriate zones.
+
+The sidebar RFID Monitor includes native Qt live, configuration, presence, history and diagnostics tabs. See [RFID installation and mapping](docs/RFID.md) for the Windows x86 bridge build, reader connection, and antenna setup.
 
 Available functionality depends on the installed SDK and reader adapter.
 

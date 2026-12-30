@@ -21,7 +21,8 @@ def test_navigation(tmp_path, monkeypatch):
         raise AssertionError("Navigation and settings must open without a password")
     monkeypatch.setattr(QInputDialog, "getText", unexpected_prompt)
     assert not any("administrator" in b.text().lower() for b in window.findChildren(QPushButton))
-    for i in range(7):
+    assert [b.text().strip() for b in window.buttons] == ['Live Monitoring', 'Evidence', 'Reports', 'Configuration']
+    for i in range(4):
         window.navigate(i)
         app.processEvents()
         assert window.stack.currentIndex() == i

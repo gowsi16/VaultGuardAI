@@ -4,6 +4,7 @@ from PySide6.QtWidgets import QComboBox, QFrame, QGridLayout, QHBoxLayout, QLabe
 from core.workflow_steps import STEPS
 from PySide6.QtGui import QColor, QIcon, QImageReader, QPixmap
 from pathlib import Path
+from datetime import datetime
 
 from ui.icons import icon
 from ui.widgets.activity import Timeline, clock
@@ -15,6 +16,10 @@ def duration(seconds):
     minutes, sec = divmod(int(max(0, seconds)), 60)
     hours, minutes = divmod(minutes, 60)
     return f"{hours:02}:{minutes:02}:{sec:02}"
+
+
+def preview_columns(count):
+    return 1 if count <= 1 else 2 if count == 2 or count == 4 else 3
 
 
 class Metric(QFrame):
@@ -42,6 +47,7 @@ class Metric(QFrame):
         text.addWidget(label)
         text.addWidget(self.value)
         text.addWidget(self.sub)
+        self.text_layout = text
         text.setAlignment(Qt.AlignVCenter)
         layout.addLayout(text, 1)
 
@@ -50,6 +56,7 @@ class Dashboard(QWidget):
     def __init__(self, cfg, open_evidence, directory, audit=None):
         super().__init__()
         self.evidence_directory = Path(directory).resolve()
+        self.open_evidence = open_evidence
         self.sid = None
         self.phase2 = cfg.get('_phase2',False)
         self.layout_main = QVBoxLayout(self)
@@ -67,12 +74,11 @@ class Dashboard(QWidget):
         ]
         if self.phase2:
             self.metrics = [Metric(title, glyph, '#60a5fa', '#18304b') for title,glyph in
-                [('Live Outside','users'),('Live Inside','inside'),('Entry','enter'),('Exit','exit'),('Dwell Time','history')]]
+                [('Live Outside','users'),('Live Inside','inside'),('Entry','enter'),('Exit','exit')]]
             self.metrics[0].setToolTip("Distinct confirmed persons currently detected inside the configured Outside ROI (excluding vault inside).")
             self.metrics[1].setToolTip("Confirmed vault occupancy from crossings compared with Inside ROI observation.")
             self.metrics[2].setToolTip("Vault entry count during the current monitoring session.")
             self.metrics[3].setToolTip("Vault exit count during the current monitoring session.")
-            self.metrics[4].setToolTip("Current vault dwell time for active occupancy (Unknown when entry time is unavailable).")
         for metric in self.metrics:
             top.addWidget(metric, 1)
         self.layout_main.addLayout(top, 9)
@@ -83,7 +89,7 @@ class Dashboard(QWidget):
         self.empty_cameras = QFrame()
         self.empty_cameras.setObjectName("card")
         empty_layout = QVBoxLayout(self.empty_cameras)
-        empty_label = QLabel("No connected cameras in preview grid.\nUse Start Monitoring or connect cameras in Configuration.")
+        empty_label = QLabel("No active cameras")
         empty_label.setAlignment(Qt.AlignCenter)
         empty_label.setStyleSheet("color:#93a6bd; font-size:13px;")
         empty_layout.addWidget(empty_label)
@@ -99,6 +105,16 @@ class Dashboard(QWidget):
                 views.addWidget(camera, 0, index)
         if self.phase2:
             self._layout_cameras()
+            self.outside_filter = QComboBox()
+            self.outside_filter.addItem('All Outside Areas', None)
+            for name, source in cfg['cameras'].items():
+                area = source.get('zone_id') or name
+                if area == 'vault' or self.outside_filter.findData(area) >= 0:
+                    continue
+                self.outside_filter.addItem(area.replace('_', ' ').title(), area)
+            self.outside_filter.currentIndexChanged.connect(self._update_filtered_counts)
+            self.outside_filter.setToolTip('Filter Live Outside by monitored area')
+            self.metrics[0].text_layout.addWidget(self.outside_filter)
         self.layout_main.addLayout(views, 48)
         self._banner()
         row = QHBoxLayout()
@@ -111,9 +127,13 @@ class Dashboard(QWidget):
         if self.phase2:
             self.tabs = QTabWidget()
             self.tabs.addTab(self.timeline, "Live Activity")
-            self.entry_snaps = QListWidget()
-            self.entry_snaps.itemClicked.connect(lambda item: open_evidence(item.data(Qt.UserRole)))
-            self.entry_snaps.itemDoubleClicked.connect(lambda item: open_evidence(item.data(Qt.UserRole)))
+            self.entry_snaps = QTableWidget(0, 7)
+            self.entry_snaps.setHorizontalHeaderLabels(['Visit ID', 'Person ID', 'Entry date and time',
+                                                         'Exit date and time', 'Dwell time', 'Entry snapshot', 'Exit snapshot'])
+            self.entry_snaps.horizontalHeader().setStretchLastSection(True)
+            self.entry_snaps.verticalHeader().hide()
+            self.entry_snaps.setEditTriggers(QTableWidget.NoEditTriggers)
+            self.entry_snaps.itemClicked.connect(lambda item: open_evidence(item.data(Qt.UserRole)) if item.data(Qt.UserRole) else None)
             self.tabs.addTab(self.entry_snaps, "Entry & Exit Snaps")
             self.face_card_snaps = QListWidget()
             self.face_card_snaps.itemClicked.connect(lambda item: open_evidence(item.data(Qt.UserRole)))
@@ -142,7 +162,8 @@ class Dashboard(QWidget):
         self.update_state({})
 
     def _layout_cameras(self):
-        active = [camera for camera in self.cameras.values() if camera.property("connected")] if self.phase2 else list(self.cameras.values())
+        active = ([camera for camera in self.cameras.values() if camera.property('connected')]
+                  if self.phase2 else list(self.cameras.values()))
         while self.views.count():
             item = self.views.takeAt(0)
             if item.widget():
@@ -158,7 +179,7 @@ class Dashboard(QWidget):
             self.empty_cameras.show()
             return
         self.empty_cameras.hide()
-        columns = 1 if len(active) == 1 else 2 if len(active) <= 4 else 3
+        columns = preview_columns(len(active))
         rows = (len(active) + columns - 1) // columns
         for col in range(columns):
             self.views.setColumnStretch(col, 1)
@@ -196,7 +217,6 @@ class Dashboard(QWidget):
         if sig == getattr(self, '_evidence_signature', None):
             return
         self._evidence_signature = sig
-        self.entry_snaps.clear()
         self.face_card_snaps.clear()
 
         def add_thumb(target, label, rel_path):
@@ -213,10 +233,6 @@ class Dashboard(QWidget):
                         item.setIcon(QIcon(QPixmap.fromImage(image)))
             target.addItem(item)
 
-        for record in ee_records:
-            kind = str(record.get('kind', '')).replace('_', ' ').title()
-            label = f"{kind}  •  {record.get('journey_id') or '--'}  •  {clock(record.get('time'))}  •  {record.get('visit_id') or '--'}"
-            add_thumb(self.entry_snaps, label, record.get('path'))
         if face_card_snaps:
             for person in face_card_snaps:
                 jid = person.get('id') or '--'
@@ -236,6 +252,37 @@ class Dashboard(QWidget):
                     label = f"{kind.title()}  •  {record.get('journey_id') or '--'}  •  {clock(record.get('time'))}"
                     add_thumb(self.face_card_snaps, label, record.get('path'))
 
+    def _show_visits(self, visits):
+        signature = tuple((v.get('visit_id'), v.get('entry'), v.get('exit'), v.get('dwell'),
+                           v.get('entry_path'), v.get('exit_path')) for v in visits)
+        if signature == getattr(self, '_visit_signature', None):
+            return
+        self._visit_signature = signature
+        self.entry_snaps.setRowCount(len(visits))
+        for row, visit in enumerate(visits):
+            def date(value):
+                return datetime.fromisoformat(value).astimezone().strftime('%d %b %Y %H:%M:%S') if value else '—'
+
+            values = (visit.get('visit_id') or '—', visit.get('person_id') or '—',
+                      date(visit.get('entry')),
+                      date(visit.get('exit')) if visit.get('exit') else visit.get('state', 'Incomplete'),
+                      visit.get('dwell') or 'Incomplete')
+            for column, value in enumerate(values):
+                self.entry_snaps.setItem(row, column, QTableWidgetItem(value))
+            for column, kind in ((5, 'entry'), (6, 'exit')):
+                rel = visit.get(kind + '_path')
+                item = QTableWidgetItem('View snapshot' if rel else 'No snapshot')
+                item.setData(Qt.UserRole, rel)
+                if rel:
+                    path = (self.evidence_directory / str(rel)).resolve()
+                    if self.evidence_directory in path.parents and path.is_file():
+                        reader = QImageReader(str(path))
+                        reader.setScaledSize(QSize(64, 44))
+                        image = reader.read()
+                        if not image.isNull():
+                            item.setIcon(QIcon(QPixmap.fromImage(image)))
+                self.entry_snaps.setItem(row, column, item)
+
     def _banner(self):
         frame = QFrame()
         frame.setObjectName("instruction")
@@ -254,7 +301,7 @@ class Dashboard(QWidget):
         self.instruction.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         layout.addWidget(self.instruction, 1)
         self.workflow = QLabel()
-        self.workflow.setStyleSheet("background:#ffffff; color:#1d57b2; padding:5px 12px;"
+        self.workflow.setStyleSheet("background:#1c385d; color:#c9e0ff; padding:5px 12px;"
                                     "border-radius:7px; font-size:11px; font-weight:700;")
         self.workflow.setTextFormat(Qt.PlainText)
         layout.addWidget(self.workflow, 0, Qt.AlignVCenter)
@@ -267,7 +314,8 @@ class Dashboard(QWidget):
         layout.setSpacing(10)
         layout.setContentsMargins(14, 10, 10, 10)
         self.values = []
-        for title in ("Session ID", "Start time", "Session duration", "Vault occupied"):
+        titles = ("Session ID", "Start time", "Session duration") if self.phase2 else ("Session ID", "Start time", "Session duration", "Vault occupied")
+        for title in titles:
             item = QVBoxLayout()
             item.setSpacing(3)
             label = QLabel(title)
@@ -281,15 +329,44 @@ class Dashboard(QWidget):
         parent.addWidget(frame)
 
     def set_frame(self, name, frame, overlays):
-        self.cameras[name].set_frame(frame, overlays)
+        if name in self.cameras:
+            self.cameras[name].set_frame(frame, overlays)
 
     def set_camera(self, name, status, details=""):
         if name not in self.cameras:
             return
         camera = self.cameras[name]
         camera.set_status(status, details)
-        camera.setProperty("connected", status in ("Live", "Connected"))
+        camera.setProperty("connected", status == "Live")
+        if self.phase2 and status != 'Live' and name in getattr(self, '_camera_counts', {}):
+            self._camera_counts[name] = dict(self._camera_counts[name], count=0, status='Unavailable')
+            self._update_filtered_counts()
         self._layout_cameras()
+
+    def remove_camera(self, name):
+        camera = self.cameras.pop(name, None)
+        if camera is not None:
+            if self.phase2:
+                getattr(self, '_camera_counts', {}).pop(name, None)
+                self._update_filtered_counts()
+            self._layout_cameras()
+            camera.deleteLater()
+
+    def _update_filtered_counts(self):
+        from core.live_counts import aggregate
+        rows = getattr(self, '_camera_counts', {})
+        outside_area = self.outside_filter.currentData()
+        totals = aggregate(rows)
+        if outside_area:
+            outside_rows = {name: row for name, row in rows.items() if row.get('area') == outside_area}
+            totals['outside'] = aggregate(outside_rows)['outside']
+        for metric, kind in zip(self.metrics[:2], ('outside', 'inside')):
+            item = totals[kind]
+            value = item['count']
+            metric.value.setText(str(value))
+            note = 'Camera detections; unique count uncertain' if item['unique_uncertain'] else 'ROI persons'
+            metric.sub.setText(f"{note} | Partial camera coverage" if item['partial'] else note)
+            metric.sub.show()
 
     @Slot(dict)
     def update_state(self, state):
@@ -300,39 +377,23 @@ class Dashboard(QWidget):
         people = session.get("persons", [])
         entered, exited = session.get("entries", 0), session.get("exits", 0)
         if self.phase2:
-            outside_status = state.get("outside_status", "Connecting" if state else "Pending")
-            live_outside = state.get("live_outside")
-            outside_val = str(live_outside) if (outside_status == "Live" and live_outside is not None) else str(outside_status)
-            inside_confirmed = state.get("live_inside", 0)
-            inside_obs = state.get("observed_inside")
-            inside_status = state.get("inside_status", "Connecting" if state else "Pending")
-            entry_unknown = bool(state.get("entry_time_unknown"))
-            dwell_val = "Unknown" if entry_unknown else duration(state.get("occupied", 0))
-            counts = (outside_val, inside_confirmed, entered, exited, dwell_val)
+            self._camera_counts = state.get('camera_counts', {})
+            for row in self._camera_counts.values():
+                area = row.get('area')
+                if row.get('category') == 'outside' and area and self.outside_filter.findData(area) < 0:
+                    self.outside_filter.addItem(area.replace('_', ' ').title(), area)
+            counts = (0, 0, entered, exited)
             for metric, n in zip(self.metrics, counts):
                 metric.value.setText(str(n))
-            branch_occ = state.get("branch_occupancy")
-            outside_sub = "Outside ROI" + (f" • Last: {live_outside}" if outside_status == "Stale" and live_outside is not None else "")
-            self.metrics[0].sub.setText(outside_sub)
-            self.metrics[0].sub.show()
-            branch_note = f"\nBranch-wide occupancy (separate): {branch_occ}" if branch_occ is not None else ""
-            self.metrics[0].setToolTip(
-                f"Distinct confirmed persons currently detected in the configured Outside ROI.\nStatus: {outside_status}{branch_note}"
-            )
-            if state.get("inside_discrepancy"):
-                self.metrics[1].sub.setText(f"⚠ ROI {inside_obs} != Crossing {inside_confirmed}")
-                self.metrics[1].sub.setStyleSheet("font-size:11px; color:#fbbf24; font-weight:600;")
-                self.metrics[1].setToolTip(
-                    f"Discrepancy warning: Crossing occupancy is {inside_confirmed}, Inside ROI observation is {inside_obs}."
-                )
-            else:
-                obs_label = str(inside_obs) if inside_obs is not None else str(inside_status)
-                self.metrics[1].sub.setText(f"Inside ROI: {obs_label}")
-                self.metrics[1].sub.setStyleSheet("font-size:11px; color:#94a3b8;")
-                self.metrics[1].setToolTip(
-                    f"Confirmed vault occupancy: {inside_confirmed} | Observed in Inside ROI: {obs_label} ({inside_status})."
-                )
-            self.metrics[1].sub.show()
+            self.metrics[0].setToolTip('Current detections in monitored outside areas. See camera panels for connection status.')
+            self.metrics[1].setToolTip('Current detections in Vault Room. A disconnected camera cannot confirm an empty vault.')
+            self._update_filtered_counts()
+            for name, row in self._camera_counts.items():
+                if name in self.cameras:
+                    camera = self.cameras[name]
+                    camera.visible = row['count'] if row['status'] == 'Live' else 0
+                    camera.diagnostic_text = f"{row['name']}: {row['count']} ROI persons" if row['status'] == 'Live' else f"{row['name']}: {row['status']}"
+                    camera.repaint_views()
             combined = state.get("combined_session") or {}
             if combined:
                 self.metrics[2].sub.setText(f"Combined: {combined.get('entries', 0)}")
@@ -344,8 +405,6 @@ class Dashboard(QWidget):
                 self.metrics[3].sub.setText("Current session")
                 self.metrics[2].sub.show()
                 self.metrics[3].sub.show()
-            self.metrics[4].sub.setText("Entry time unknown" if entry_unknown else f"Session: {duration(state.get('duration', 0))}")
-            self.metrics[4].sub.show()
         else:
             counts = (len(people), sum(bool(p["card_path"]) for p in people),
                       sum(bool(p["face_path"]) for p in people), entered, max(0, entered - exited), exited)
@@ -356,9 +415,9 @@ class Dashboard(QWidget):
         uncertain = entered - exited - len(stays)
         if uncertain > 0:
             durations.append(f"Uncertain individual duration for {uncertain} occupants")
-        if not self.phase2 or durations:
+        if not self.phase2:
             self.metrics[4].setToolTip("\n".join(durations) if durations else "Active vault dwell time")
-        for name, key in (("entrance", "visible"), ("vault", "vault_visible")):
+        for name, key in (() if self.phase2 else (("entrance", "visible"), ("vault", "vault_visible"))):
             if name not in self.cameras:
                 continue
             camera = self.cameras[name]
@@ -370,13 +429,15 @@ class Dashboard(QWidget):
         occupied_text = "Unknown" if state.get("entry_time_unknown") else duration(state.get("occupied", 0))
         for label, value in zip(self.values, (self.sid or "—", clock(session.get("start")),
                                              duration(state.get("duration", 0)),
-                                             occupied_text)):
+                                             occupied_text)[:len(self.values)]):
             label.setText(value)
         if people != self.captures.records:
             self.captures.populate(people)
         self._show_evidence(state.get('evidence_records', []),
                             state.get('entry_exit_snaps'),
                             state.get('face_card_snaps'))
+        if self.phase2:
+            self._show_visits(state.get('visit_details', []))
         if hasattr(self, 'person_selector'):
             workflows = state.get("workflows", {})
             labels = state.get("workflow_labels", {})

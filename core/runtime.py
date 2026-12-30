@@ -9,6 +9,7 @@ from core.session_service import SessionService
 from services.notification_service import NotificationService
 from services.exports import ExportQueue
 from services.enterprise_runtime import EnterpriseRuntime
+from core.monitoring_modes import UNIFIED, uses_cameras, uses_rfid
 
 
 class Runtime(QObject):
@@ -17,6 +18,8 @@ class Runtime(QObject):
         self.root = root
         self.cfg = deepcopy(cfg)
         self.started=False
+        self.monitoring_mode=None
+        self.session_camera_workers=set()
         self.closed=False
         self.db = db
         self.window = window
@@ -63,46 +66,84 @@ class Runtime(QObject):
             return
         if self.started:
             return
+        mode = self.window.mode_selector.currentText() or UNIFIED
         self.started = True
+        self.monitoring_mode = mode
         self.window.start_button.setEnabled(False)
         self.window.stop_button.setEnabled(True)
+        self.window.mode_selector.setEnabled(False)
         self.exports.resume()
-        if self.inference.stopping.is_set() or self.inference.isFinished():
-            self.inference = self._new_inference()
-        if self.cfg.get('_phase2'):
-            self.sessions.start_monitoring()
-            from datetime import datetime
-            now = datetime.now().astimezone()
-            for name, st in list(self.window.camera_states.items()):
-                if st in ('Live', 'Connecting', 'Offline', 'Disabled', 'Ended', 'Disconnected'):
-                    self.enterprise.submit(self.sessions.person_monitor.health, name, st, now)
-        self.cameras.start()
-        self.inference.start()
-        self.timer.start()
+        try:
+            if self.cfg.get('_phase2'):
+                self.sessions.start_monitoring(mode)
+                self.enterprise.start_session(mode)
+            if uses_cameras(mode):
+                prior_workers=set(self.cameras.workers)
+                if self.inference.stopping.is_set() or self.inference.isFinished():
+                    self.inference = self._new_inference()
+                if self.cfg.get('_phase2'):
+                    from datetime import datetime
+                    now = datetime.now().astimezone()
+                    for name, st in list(self.window.camera_states.items()):
+                        if st in ('Live', 'Connecting', 'Offline', 'Disabled', 'Ended', 'Disconnected'):
+                            self.enterprise.submit(self.sessions.person_monitor.health, name, st, now)
+                self.cameras.start()
+                self.session_camera_workers=set(self.cameras.workers)-prior_workers
+                self.inference.start()
+                self.timer.start()
+            else:
+                self.window.rfid_session_view.reset()
+        except Exception:
+            if self.cfg.get('_phase2'):
+                try:
+                    self.enterprise.stop_session()
+                    self.sessions.stop_monitoring()
+                except Exception:
+                    pass
+            self.started = False
+            self.monitoring_mode = None
+            self.window.start_button.setEnabled(True)
+            self.window.stop_button.setEnabled(False)
+            self.window.mode_selector.setEnabled(True)
+            raise
 
     def stop_monitoring(self):
         if self.closed or not self.started:
             return
         self.started = False
+        mode = self.monitoring_mode
+        self.monitoring_mode = None
         self.window.start_button.setEnabled(False)
         self.window.stop_button.setEnabled(False)
         self.timer.stop()
         self.overlays.clear()
         self.shown.clear()
         self.labels.clear()
-        self.inference.stop()
-        self.cameras.stop()
-        for name in self.cameras.cameras:
-            self.window.clear_frame(name)
-            if self.cameras.cameras[name].get('type') != 'disabled':
-                self.window.set_camera(name, 'Stopped', 'Monitoring stopped')
+        if uses_cameras(mode):
+            self.inference.stop()
+            self.cameras.stop_owned(self.session_camera_workers)
+            self.session_camera_workers.clear()
+            if not self.cameras.workers:
+                self.cameras.stop()
+            for name in self.cameras.cameras:
+                if any(getattr(worker, 'name', None) == name for worker in self.cameras.workers):
+                    continue
+                self.window.clear_frame(name)
+                if self.cameras.cameras[name].get('type') != 'disabled':
+                    self.window.set_camera(name, 'Stopped', 'Monitoring stopped')
+            if self.cameras.workers:
+                self.ensure_preview()
         if self.cfg.get('_phase2'):
+            self.enterprise.stop_session()
             self.sessions.stop_monitoring()
             from services.phase2_reports import automatic
             if self.enterprise.automatic_future is None or self.enterprise.automatic_future.done():
                 self.enterprise.automatic_future = self.enterprise.reports.submit(automatic, self.db)
         self.window.start_button.setText('Start Monitoring')
         self.window.start_button.setEnabled(True)
+        self.window.mode_selector.setEnabled(True)
+        if self.cameras.workers:
+            self.ensure_preview()
         if hasattr(self.window, 'refresh_sessions'):
             self.window.refresh_sessions()
 
@@ -130,7 +171,7 @@ class Runtime(QObject):
                 self.inference.lost[name].set()
             self.sessions.interrupt(name, status)
             self.window.clear_frame(name)
-        self.window.set_camera(name, status, details)
+        self.window.set_camera(name, 'Offline' if status in ('Disconnected', 'Frozen') else status, details)
 
     @Slot(float, float)
     def measured(self, fps, latency):
@@ -168,11 +209,13 @@ class Runtime(QObject):
                     regions.canvas.set_frame(latest[2])
                 refreshed = True
         if self.sampling:
-            self.displayed += int(refreshed and self.window.stack.currentIndex() in (0, 3))
+            self.displayed += int(refreshed and self.window.stack.currentIndex() in (0, 1))
             self.metrics()
 
     def stop(self):
         if self.closed:return
+        if self.started:
+            self.stop_monitoring()
         self.closed=True
         self.started=False
         self.window.start_button.setEnabled(True)

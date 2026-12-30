@@ -10,6 +10,7 @@ from reportlab.lib import colors
 from reportlab.lib.styles import getSampleStyleSheet
 from reportlab.lib.units import inch
 from reportlab.platypus import SimpleDocTemplate,Paragraph,Spacer,Table,TableStyle,Image,PageBreak
+from core.visit_details import visit_details
 
 
 def export(db,kind,reference,path):
@@ -23,7 +24,7 @@ def export(db,kind,reference,path):
             session=details['session']
             start,end=session['start'],session['end'] or datetime.now().astimezone().isoformat()
             story.append(Paragraph(escape(
-                f"Session {session['id']} | Status: {session['status']} | "
+                f"Session {session['id']} | Mode: {session['mode']} | Status: {session['status']} | "
                 f"Start: {datetime.fromisoformat(session['start']).astimezone().strftime('%Y-%m-%d %H:%M:%S %z')} | "
                 f"End: {datetime.fromisoformat(session['end']).astimezone().strftime('%Y-%m-%d %H:%M:%S %z') if session['end'] else 'Active'} | "
                 f"Entries: {session['entries']} | Exits: {session['exits']} | Peak occupancy: {session['peak_occupancy']}"
@@ -32,7 +33,7 @@ def export(db,kind,reference,path):
             events=details['events']
             violations=details['violations']
             evidence=details['snapshots']
-            reads=[dict(r) for r in conn.execute('SELECT * FROM rfid_reads WHERE time>=? AND time<=? ORDER BY time',(start,end))]
+            reads=details['reads']
             videos=[dict(r) for r in conn.execute('SELECT * FROM recordings WHERE start<=? AND (end IS NULL OR end>=?)',(end,start))]
             health=[dict(r) for r in conn.execute('SELECT * FROM phase2_health_events WHERE time>=? AND time<=? ORDER BY time',(start,end))]
         elif kind=='combined':
@@ -77,8 +78,10 @@ def export(db,kind,reference,path):
             text='<br/>'.join('<b>'+escape(key.replace('_',' ').title())+':</b> '+escape(str(row.get(key) if row.get(key) is not None else 'Unknown / unavailable')) for key in keys)
             story.append(Paragraph(text,styles['BodyText']));story.append(Spacer(1,6))
     section('Camera and zone references',zones,['id','name','config'])
-    section('Individual visits — temporary references; identity not verified',visits,
-        ['id','journey_id','zone_id','camera_id','entry','exit','dwell','credential','status','compliance'])
+    section('Individual vault visits — temporary references; identity not verified',
+        visit_details(visits, evidence, events),
+        ['visit_id','person_id','zone_id','camera_id','entry','exit','total_dwell_time',
+         'state','entry_path','exit_path','credential','status','compliance'])
     section('Chronological event timeline',events,['time','camera_id','journey_id','event','payload'])
     section('RFID observations',reads,['time','reader_id','uid','status','payload'])
     section('Violation evidence: expected and observed conditions',violations,

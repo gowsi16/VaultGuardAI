@@ -15,7 +15,7 @@ class PersonCard(QFrame):
     def __init__(self, person, panel):
         super().__init__()
         self.setObjectName("personCard")
-        self.setStyleSheet("QFrame#personCard { background:#f7f9fd; border-radius:8px; }")
+        self.setStyleSheet("QFrame#personCard { background:#172638; border:1px solid #304258; border-radius:8px; }")
         layout = QHBoxLayout(self)
         layout.setContentsMargins(9, 7, 10, 7)
         layout.setSpacing(9)
@@ -23,7 +23,7 @@ class PersonCard(QFrame):
                                   ("face", "Face", "face")):
             relative = person[key + "_path"]
             button = QToolButton()
-            button.setStyleSheet("background:white; padding:0; border-radius:6px; border:1px solid #dde6f2;")
+            button.setStyleSheet("background:#203348; padding:0; border-radius:6px; border:1px solid #304258;")
             button.setFixedSize(44, 40)
             button.setIconSize(QSize(19, 19))
             button.setIcon(icon(symbol, "#8194ad", 19))

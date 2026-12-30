@@ -133,6 +133,17 @@ CREATE TABLE monitoring_session_links(
 """)
 
 
+MIGRATIONS.append("""
+CREATE INDEX IF NOT EXISTS rfid_reads_time_reader ON rfid_reads(time DESC,reader_id);
+CREATE INDEX IF NOT EXISTS rfid_reads_uid_time ON rfid_reads(uid,time DESC);
+CREATE INDEX IF NOT EXISTS rfid_presence_status ON rfid_presence(reader_id,status,last_seen);
+""")
+
+MIGRATIONS.append("""
+ALTER TABLE monitoring_sessions ADD COLUMN mode TEXT NOT NULL DEFAULT 'Legacy Monitoring';
+CREATE INDEX monitoring_sessions_mode_start ON monitoring_sessions(mode,start DESC);
+""")
+
 def migrate(conn):
     version = conn.execute("PRAGMA user_version").fetchone()[0]
     if version > len(MIGRATIONS):

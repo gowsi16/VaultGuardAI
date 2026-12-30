@@ -57,18 +57,19 @@ def test_authority_and_combined_counters(env):
 def test_branch_unknown_correction_and_persistence(env):
     m,at=env
     assert m.snapshot(at)['branch_occupancy'] is None
-    assert m.snapshot(at)['live_outside'] is None
+    assert m.snapshot(at)['live_outside'] == 0
     reconcile(m,'branch',5,'Opening count','operator',at)
     p=person(m,at)
     m.cross(p,'ENTRY',at)
     assert m.snapshot(at)['branch_occupancy']==5
-    assert m.snapshot(at)['live_inside']==1
+    assert m.snapshot(at)['live_inside']==0
+    assert m.occupancy('vault')==1
     reconcile(m,'vault',2,'Recorded supporting observation','operator',at)
     assert m.occupancy('vault')==2
     with m.db.connect() as conn:
         assert conn.execute('SELECT COUNT(*) FROM occupancy_events').fetchone()[0]==1
         assert conn.execute('SELECT COUNT(*) FROM phase2_manual_corrections').fetchone()[0]==2
-    assert m.snapshot(at)['live_inside']==2
+    assert m.snapshot(at)['live_inside']==0
     assert m.snapshot(at)['branch_occupancy']==5
 
 
@@ -160,7 +161,7 @@ def test_phase2_runtime_uses_one_ledger(tmp_path):
         service.initialize()
         assert service.manager is None
         state=service.cycle({})
-        assert state['phase2'] and state['live_outside'] is None
+        assert state['phase2'] and state['live_outside'] == 0
     finally:service.stop()
 
 
@@ -205,14 +206,14 @@ def test_three_camera_phase2_navigation(env,qt):
     m,at=env
     window=MainWindow(m.db.directory,m.cfg,m.db)
     try:
-        assert len(window.live.metrics)==5
-        assert window.stack.count()==len(NAV)==9
-        assert window.configuration.count()==10
-        assert window.stack.widget(1) is window.events_page
-        assert window.stack.widget(8) is window.configuration
-        assert window.enterprise.employees not in [window.stack.widget(i) for i in range(9)]
+        assert len(window.live.metrics)==4
+        assert window.stack.count()==len(NAV)==4
+        assert window.configuration.count()==7
+        assert window.stack.widget(1) is window.evidence_browser
+        assert window.stack.widget(3) is window.configuration
+        assert window.enterprise.employees not in [window.stack.widget(i) for i in range(4)]
         window.live.update_state(m.snapshot(at))
-        assert window.live.metrics[0].value.text()=='Connecting'
+        assert window.live.metrics[0].value.text()=='0'
     finally:window.close()
 
 

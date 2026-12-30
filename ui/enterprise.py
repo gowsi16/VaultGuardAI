@@ -26,7 +26,7 @@ DEFINITIONS = {
     'employees': [('id', ''), ('name', ''), ('photo', ''), ('designation', ''), ('branch_id', ''),
                   ('branch_name', ''), ('rfid', ''), ('zones', []), ('vault_access', False),
                   ('issued', ''), ('expires', ''), ('active', True), ('revoked', False), ('remarks', '')],
-    'rfid_readers': [('id', ''), ('name', ''), ('type', ('sdk', 'keyboard', 'serial', 'tcp', 'uhf')),
+    'rfid_readers': [('id', ''), ('name', ''), ('type', ('cf81x', 'sdk', 'keyboard', 'serial', 'tcp', 'uhf')),
                      ('enabled', True), ('zone_id', '@zones'), ('camera_id', '@optional_cameras'),
                      ('manufacturer',''), ('model',''), ('sdk_location',''),
                      ('ip', ''), ('port', 0.0), ('serial_port', ''), ('baud_rate', 0.0),
@@ -502,6 +502,40 @@ class RFIDPage(QWidget):
             self.injected.emit(self.reader.currentText(), self.uid.text().strip()); self.uid.clear()
 
 
+class HealthPage(QWidget):
+    refresh_requested = Signal()
+
+    def __init__(self):
+        super().__init__()
+        layout = QVBoxLayout(self)
+        heading = QHBoxLayout()
+        heading.addWidget(QLabel('System Health', objectName='title'))
+        heading.addStretch()
+        self.updated = QLabel('Last Updated: Waiting for first refresh')
+        heading.addWidget(self.updated)
+        self.refresh_button = QPushButton('Refresh')
+        self.refresh_button.clicked.connect(lambda: self.refresh_requested.emit())
+        heading.addWidget(self.refresh_button)
+        layout.addLayout(heading)
+        self.details = QTextBrowser()
+        self.details.setPlainText('Collecting system health...')
+        layout.addWidget(self.details, 1)
+
+    def set_report(self, values, updated):
+        self.updated.setText('Last Updated: ' + updated)
+        lines = []
+        for name, value in values.items():
+            if isinstance(value, dict):
+                lines.append(name.replace('_', ' ').title() + ':')
+                lines.extend('  ' + str(key) + ': ' + str(item) for key, item in value.items())
+            else:
+                lines.append(name.replace('_', ' ').title() + ': ' + str(value))
+        self.details.setPlainText('\n'.join(lines))
+
+    def toPlainText(self):
+        return self.details.toPlainText()
+
+
 class EnterprisePages:
     def __init__(self, window):
         self.store = EnterpriseStore(window.db); self.store.seed(window.cfg)
@@ -522,7 +556,7 @@ class EnterprisePages:
         self.pages = [self.people, self.employees, self.rfid, self.zones, self.rules, self.alerts, self.audit]
         self.overview = Overview(self.people)
         self.pages.append(self.overview)
-        self.health = QTextBrowser()
+        self.health = HealthPage()
         self.pages.append(self.health)
 
 

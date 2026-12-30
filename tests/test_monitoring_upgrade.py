@@ -100,8 +100,8 @@ def test_camera_connecting_disconnected_and_stale(mon_env):
     m, _, _, _, at = mon_env
     m.start_monitoring_session(at)
     snap_conn = m.snapshot(at)
-    assert snap_conn["outside_status"] == "Connecting"
-    assert snap_conn["live_outside"] is None
+    assert snap_conn["outside_status"] == "Unavailable"
+    assert snap_conn["live_outside"] == 0
 
     m.health("entrance", "Live", at)
     m.observe({"entrance": Observation(at, _frame(), tracks={1: _box_at(0.50, 0.25)}, valid=True)})
@@ -110,7 +110,9 @@ def test_camera_connecting_disconnected_and_stale(mon_env):
 
     # Stale when observations stop updating past stale threshold
     stale_snap = m.snapshot(at + timedelta(seconds=12))
-    assert stale_snap["outside_status"] == "Stale"
+    assert stale_snap["outside_status"] == "Unavailable"
+    assert stale_snap["camera_counts"]["entrance"]["status"] == "Stale"
+    assert stale_snap["live_outside"] == 0
 
     # Detector unavailable (valid=False)
     m.observe({"entrance": Observation(at + timedelta(seconds=13), _frame(), tracks={}, valid=False)})
@@ -121,7 +123,27 @@ def test_camera_connecting_disconnected_and_stale(mon_env):
     m.health("entrance", "Offline", at + timedelta(seconds=15))
     off_snap = m.snapshot(at + timedelta(seconds=15))
     assert off_snap["outside_status"] == "Unavailable"
-    assert off_snap["live_outside"] is None
+    assert off_snap["live_outside"] == 0
+    assert off_snap["camera_counts"]["entrance"]["count"] == 0
+    assert off_snap["camera_counts"]["entrance"]["status"] == "Unavailable"
+
+
+def test_vault_disconnect_clears_display_without_recording_exit(mon_env):
+    m, _, db, _, at = mon_env
+    sid = m.start_monitoring_session(at)
+    m.health('vault', 'Live', at)
+    m.observe({'vault': Observation(at, _frame(), tracks={7: _box_at(0.5, 0.75)}, valid=True)})
+    before = m.snapshot(at)
+    assert before['live_inside'] == 1
+    occupancy = m.occupancy('vault')
+    m.health('vault', 'Offline', at + timedelta(seconds=1))
+    after = m.snapshot(at + timedelta(seconds=1))
+    assert after['live_inside'] == 0
+    assert after['inside_status'] == 'Unavailable'
+    assert after['camera_counts']['vault']['count'] == 0
+    assert after['session']['exits'] == 0
+    assert m.occupancy('vault') == occupancy
+    assert db.get_monitoring_session(sid)['session']['exits'] == 0
 
 
 def test_person_enters_and_leaves_outside_roi(mon_env):
@@ -191,7 +213,7 @@ def test_confirmed_vault_entry_and_exit_and_independent_workflows(mon_env):
         t = at + timedelta(seconds=4, milliseconds=200 * i)
         m.observe({"entrance": Observation(t, frame, tracks={101: _box_at(cx, cy)}, valid=True)})
     snap_out = m.snapshot(at + timedelta(seconds=6))
-    assert snap_out["live_inside"] == 0
+    assert snap_out["live_inside"] == 1  # Vault camera still observes its last person.
     assert snap_out["session"]["entries"] == 1
     assert snap_out["session"]["exits"] == 1
 
@@ -242,7 +264,8 @@ def test_start_while_person_already_inside_preserves_occupancy(mon_env):
 
     s2 = m.start_monitoring_session(at + timedelta(seconds=10))
     snap = m.snapshot(at + timedelta(seconds=10))
-    assert snap["live_inside"] == 1
+    assert snap["live_inside"] == 0  # Historical occupancy is not a live observation.
+    assert m.occupancy('vault') == 1
     assert snap["entry_time_unknown"] is True
     assert snap["session"]["entries"] == 0
     assert snap["session"]["exits"] == 0
@@ -271,6 +294,18 @@ def test_historical_sessions_retain_timestamps_evidence_and_pdf(mon_env, tmp_pat
     assert len(details["events"]) >= 2
     assert len(details["snapshots"]) >= 1
     assert len(details["visits"]) == 1
+
+
+def test_completed_visit_persists_entry_exit_and_dwell(mon_env):
+    m, _, db, _, at = mon_env
+    sid = m.start_monitoring_session(at)
+    person = m._journey('entrance', 'dwell-person', at)
+    visit_id = m.cross(person, 'ENTRY', at)
+    m.cross(person, 'EXIT', at + timedelta(hours=1, minutes=2, seconds=3))
+    visit = next(v for v in db.get_monitoring_session(sid)['visits'] if v['id'] == visit_id)
+    assert visit['entry'] == at.isoformat()
+    assert visit['exit'] == (at + timedelta(hours=1, minutes=2, seconds=3)).isoformat()
+    assert visit['dwell'] == 3723
 
 
 def test_no_duplicate_session_on_repeated_start(mon_env, tmp_path):
@@ -372,7 +407,7 @@ def test_database_migration_compatibility(tmp_path):
     db = Database(db_dir)
     assert list(db_dir.glob("vault.pre-v6.*.sqlite3"))
     with db.connect() as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == len(MIGRATIONS) == 6
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == len(MIGRATIONS) == 8
         legacy = conn.execute("SELECT id FROM sessions").fetchone()
         assert legacy and legacy["id"] == "VLT-20261229-0001"
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
@@ -395,13 +430,13 @@ def test_live_inside_discrepancy_and_no_multi_camera_double_count(mon_env, qt, t
     snap = m.snapshot(at + timedelta(seconds=1))
     assert snap["live_outside"] == 1
     assert snap["observed_inside"] == 2
-    assert snap["live_inside"] == 0
+    assert snap["live_inside"] == 2
     assert snap["inside_discrepancy"] is True
 
     window = MainWindow(tmp_path, cfg, db)
     try:
         window.live.update_state(snap)
-        assert "Discrepancy" in window.live.metrics[1].toolTip() or "ROI 2 != Crossing 0" in window.live.metrics[1].sub.text()
+        assert window.live.metrics[1].value.text() == '2'
     finally:
         window.close()
 
@@ -500,7 +535,7 @@ def test_monitoring_history_page_12_columns_and_runtime_restart(qt, tmp_path):
         assert window.live.sid == rows_two[0]["id"]
 
         expected_headers = [
-            "Session ID", "Start date", "Start time", "End date", "End time", "Duration",
+            "Session ID", "Monitoring mode", "Start date", "Start time", "End date", "End time", "Duration",
             "Entry count", "Exit count", "Peak vault occupancy", "Session status",
             "Violation count", "Report availability",
         ]

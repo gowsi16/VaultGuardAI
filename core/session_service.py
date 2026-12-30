@@ -96,7 +96,7 @@ class SessionService(QObject):
                 self.person_monitor.tick(now)
             state = self.person_monitor.snapshot(max((v.time for v in valid.values()), default=now))
             session=state.get('session') or {}
-            active=state['live_inside']>0 or any(p['approaching'] and not p['lost'] for p in self.person_monitor.tracks.values())
+            active=(state['live_inside'] or 0)>0 or any(p['approaching'] and not p['lost'] for p in self.person_monitor.tracks.values())
             active=active or now<getattr(self.person_monitor,'record_until',now)
             for camera,obs in valid.items():
                 self.recording.submit(camera,obs.time,obs.frame,active,session.get('id') if not session.get('end') else None)
@@ -147,19 +147,19 @@ class SessionService(QObject):
             self.last_tick = monotonic()
         return state
 
-    def start_monitoring(self):
-        return self.worker.submit(self._start_monitoring).result()
+    def start_monitoring(self, mode='Unified Monitoring'):
+        return self.worker.submit(self._start_monitoring, mode).result()
 
-    def _start_monitoring(self):
+    def _start_monitoring(self, mode='Unified Monitoring'):
         if not hasattr(self, 'person_monitor'):
             self.person_monitor = PersonMonitor(self.cfg, self.journal.db, self.evidence)
             self.person_monitor.action_event = self.action_event.emit
         if self.cfg.get('_phase2'):
             from services.operational_settings import load
             from services.recording import RecordingWorker
-            if not hasattr(self, 'recording') or not self.recording.thread.is_alive():
+            if mode != 'RFID Monitoring' and (not hasattr(self, 'recording') or not self.recording.thread.is_alive()):
                 self.recording = RecordingWorker(self.journal.db, load(self.journal.db)['recording'], self.cfg['cameras'])
-            self.person_monitor.start_monitoring_session()
+            self.person_monitor.start_monitoring_session(mode=mode)
             state = self.person_monitor.snapshot(datetime.now().astimezone())
             self.changed.emit(state)
             return state

@@ -138,7 +138,7 @@ class Database:
             ).fetchone()
         return f"MON-{day}-{seq:04d}"
 
-    def start_monitoring_session(self, sid, at, occupancy=0):
+    def start_monitoring_session(self, sid, at, occupancy=0, mode='Unified Monitoring'):
         stamp = at.astimezone().isoformat()
         with self.connect() as db:
             for row in db.execute("SELECT id, start FROM monitoring_sessions WHERE end IS NULL").fetchall():
@@ -148,9 +148,9 @@ class Database:
                     (stamp, dur, row["id"]),
                 )
             db.execute(
-                "INSERT INTO monitoring_sessions(id, start, entries, exits, peak_occupancy, status, violations) "
-                "VALUES (?, ?, 0, 0, ?, 'ACTIVE', 0)",
-                (sid, stamp, max(0, int(occupancy))),
+                "INSERT INTO monitoring_sessions(id, start, entries, exits, peak_occupancy, status, violations, mode) "
+                "VALUES (?, ?, 0, 0, ?, 'ACTIVE', 0, ?)",
+                (sid, stamp, max(0, int(occupancy)), mode),
             )
 
     def update_monitoring_session(self, sid, *, entries=None, exits=None, peak=None, violations=None):
@@ -198,12 +198,15 @@ class Database:
         with self.connect() as db:
             db.execute("UPDATE monitoring_sessions SET report=? WHERE id=?", (str(path), sid))
 
-    def monitoring_history(self, search="", start="", end="", status=""):
+    def monitoring_history(self, search="", start="", end="", status="", mode=""):
         query = "SELECT * FROM monitoring_sessions WHERE instr(lower(id), lower(?))>0"
         params = [search]
         if status:
             query += " AND status=?"
             params.append(status)
+        if mode:
+            query += " AND mode=?"
+            params.append(mode)
         query += " ORDER BY start DESC, id DESC"
         with self.connect() as db:
             rows = [dict(r) for r in db.execute(query, params)]
@@ -256,6 +259,8 @@ class Database:
 
             events = _fetch("tracking_events", "event")
             snapshots = _fetch("evidence_records", "evidence")
+            reads = _fetch("rfid_reads", "rfid") if session.get('mode') == 'Legacy Monitoring' else [
+                dict(r) for r in db.execute("SELECT r.* FROM rfid_reads r JOIN monitoring_session_links l ON l.record_id=r.id AND l.kind='rfid' WHERE l.session_id=? ORDER BY r.time", (sid,))]
             visits = _fetch("visits", "visit", "entry")
             violations = _fetch("violations", "violation")
-        return dict(session=session, events=events, snapshots=snapshots, visits=visits, violations=violations)
+        return dict(session=session, events=events, snapshots=snapshots, reads=reads, visits=visits, violations=violations)

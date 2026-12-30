@@ -107,6 +107,9 @@ class CameraForm(QWidget):
         self.fields = {
             "name": QLineEdit(camera.get("name", name)),
             "zone_id": choices(zone_choices, current_zone),
+            "count_category": choices([("Inside Vault", "inside"), ("Outside Vault", "outside"),
+                                       ("Exclude from totals", "exclude")],
+                                      camera.get("count_category", "inside" if current_zone == "vault" else "outside")),
             "type": choices([("RTSP stream", "rtsp"), ("IP camera", "ip"),
                              ("USB camera", "usb"), ("Video file", "file"),
                              ("Disabled", "disabled")], camera["type"]),
@@ -143,6 +146,7 @@ class CameraForm(QWidget):
         form_items = [
             ("Camera Name", "name", self.fields["name"]),
             ("Zone", "zone_id", self.fields["zone_id"]),
+            ("Count Category", "count_category", self.fields["count_category"]),
             ("Source type", "type", self.fields["type"]),
             ("RTSP URL", "url", url_widget),
             ("Substream URL (optional)", "substream_url", sub_widget),
@@ -501,6 +505,7 @@ class CameraSettings(SettingsPage):
                 auto_reconnect=True,
                 name=name,
                 zone_id=page._default_zone,
+                count_category='inside' if page._default_zone == 'vault' else 'outside',
             )
             for key, default in defaults.items():
                 if key not in self.cfg["cameras"].get(name, {}) and result["cameras"][name][key] == default:

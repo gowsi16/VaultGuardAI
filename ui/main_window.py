@@ -7,7 +7,7 @@ from PySide6.QtCore import Qt, QSize, QTimer, Signal
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (
     QDialog, QFileDialog, QFrame, QHBoxLayout, QLabel,
-    QMainWindow, QMessageBox, QPushButton, QScrollArea, QStackedWidget, QTabWidget, QVBoxLayout, QWidget,
+    QMainWindow, QMessageBox, QPushButton, QScrollArea, QStackedWidget, QTabWidget, QVBoxLayout, QWidget, QComboBox,
 )
 
 from config import save_config, validate_config
@@ -19,11 +19,14 @@ from ui.icons import icon
 from ui.model_settings import ModelSettings
 from ui.system_settings import SystemSettings
 from ui.enterprise import EnterprisePages
+from ui.rfid_monitor import RFIDMonitor
+from ui.rfid_session import RFIDSessionView
+from ui.evidence_browser import EvidenceBrowser
+from core.monitoring_modes import MODES, RFID
 
 
-NAV = (("live", "Live Monitoring"), ("alert", "Events"), ("history", "Sessions"),
-       ("camera", "Evidence"), ("card", "RFID Monitor"), ("alert", "Alerts"),
-       ("history", "Reports"), ("settings", "System Health"), ("settings", "Configuration"))
+NAV = (("live", "Live Monitoring"), ("camera", "Evidence"),
+       ("history", "Reports"), ("settings", "Configuration"))
 
 
 def label(text, style):
@@ -95,24 +98,58 @@ class MainWindow(QMainWindow):
         self.stack.setContentsMargins(18, 14, 18, 14)
         main.addWidget(self.stack, 1)
         self.live = Dashboard(cfg, self.open_evidence, db.directory, db.audit)
+        self.live_page = QWidget()
+        live_layout = QVBoxLayout(self.live_page)
+        live_layout.setContentsMargins(0, 0, 0, 0)
+        controls = QHBoxLayout()
+        self.mode_selector = QComboBox()
+        self.mode_selector.addItems(MODES)
+        self.mode_selector.setMinimumWidth(210)
+        self.mode_selector.setToolTip('Choose which devices this monitoring session will own')
+        controls.addWidget(self.mode_selector)
+        controls.addWidget(self.start_button)
+        controls.addWidget(self.stop_button)
+        self.live_alert_button = QPushButton('Alerts: 0')
+        self.live_alert_button.clicked.connect(self.open_alerts)
+        controls.addWidget(self.live_alert_button)
+        controls.addStretch()
+        live_layout.addLayout(controls)
+        self.live_stack = QStackedWidget()
+        self.live_stack.addWidget(self.live)
+        self.rfid_session_view = RFIDSessionView()
+        self.live_stack.addWidget(self.rfid_session_view)
+        live_layout.addWidget(self.live_stack, 1)
+        self.mode_selector.currentTextChanged.connect(
+            lambda mode: self.live_stack.setCurrentIndex(1 if mode == RFID else 0))
         self.history = HistoryPage(db, self.open_evidence, self.export_pdf, self.export_csv)
         self.alerts = AlertsPage(db)
         self.enterprise = EnterprisePages(self)
+        self.rfid_monitor = RFIDMonitor(self.enterprise.store)
         self.camera_page = CameraSettings(cfg, self.save, store=self.enterprise.store)
         self.models = ModelSettings(cfg, self.save)
         self.system = SystemSettings(cfg, self.save)
         from ui.enterprise import AuditPage
         self.events_page = AuditPage(self.enterprise.store, 'tracking_events', self.open_evidence)
         self.evidence_page = AuditPage(self.enterprise.store, 'evidence_records', self.open_evidence)
+        self.evidence_browser = EvidenceBrowser(db, self.open_evidence)
+        self.evidence_browser.addTab(self.evidence_page, 'All Evidence Records')
         self.configuration = QTabWidget()
-        for page, title in [(self.system,'General Settings'), (self.camera_page,'Camera Configuration'),
-                            (self.enterprise.zones,'Zone Configuration'), (self.enterprise.regions,'ROI Configuration'),
-                            (self.enterprise.rfid.config,'RFID Configuration'), (self.enterprise.rules,'SOP Rules'),
-                            (self.models,'Model Configuration')]:
-            self.configuration.addTab(page,title)
+        self.general_settings = QTabWidget()
+        for page, title in [(self.system, 'General'), (self.models, 'AI Models'),
+                            (self.enterprise.employees, 'Employees'), (self.enterprise.people, 'Journeys')]:
+            self.general_settings.addTab(page, title)
+        self.rfid_setup = QTabWidget()
+        self.rfid_setup.addTab(self.rfid_monitor, 'Reader Setup & Diagnostics')
+        self.rfid_setup.addTab(self.enterprise.rfid, 'Tag Registration & Keyboard Input')
+        self.recording_settings = QTabWidget()
         from ui.operational_settings import OperationalSettings
-        for section,title in [('recording','Recording Configuration'),('storage','Storage Configuration'),('reports','Report Configuration')]:
-            self.configuration.addTab(OperationalSettings(db,section),title)
+        for section,title in [('recording','Recording'),('storage','Storage'),('reports','Report Schedule')]:
+            self.recording_settings.addTab(OperationalSettings(db,section),title)
+        for page, title in [(self.general_settings,'General Settings'), (self.camera_page,'Camera Setup'),
+                            (self.enterprise.zones,'Zone & ROI Setup'), (self.rfid_setup,'RFID Setup'),
+                            (self.enterprise.rules,'SOP Rules'), (self.recording_settings,'Recording & Storage'),
+                            (self.enterprise.health,'System Health')]:
+            self.configuration.addTab(page,title)
         self.sessions_page = QTabWidget()
         self.monitoring_history = MonitoringHistoryPage(db, self.open_evidence, self.export_monitoring_pdf)
         self.sessions_page.addTab(self.monitoring_history, 'Session History')
@@ -123,8 +160,30 @@ class MainWindow(QMainWindow):
         self.sessions_page.setCurrentIndex(0)
         from ui.reports_page import ReportsPage
         self.reports_page=ReportsPage()
-        for page in (self.live,self.events_page,self.sessions_page,self.evidence_page,self.enterprise.rfid,
-                     self.enterprise.alerts,self.reports_page,self.enterprise.health,self.configuration):
+        self.alerts_tabs = QTabWidget()
+        from ui.report_history import ReportHistory
+        self.violations_history = ReportHistory(db, 'violations', self.open_evidence)
+        self.event_history = ReportHistory(db, 'events', self.open_evidence)
+        self.alerts_tabs.addTab(self.violations_history, 'Alert History')
+        self.alerts_tabs.addTab(self.enterprise.alerts, 'SOP Violations')
+        self.alerts_tabs.addTab(self.alerts, 'Legacy Alerts')
+        self.events_tabs = QTabWidget()
+        self.events_tabs.addTab(self.event_history, 'Event History')
+        self.events_tabs.addTab(self.events_page, 'Monitoring Events')
+        self.events_tabs.addTab(self.enterprise.audit, 'Audit & Rule Evaluations')
+        self.reports_tabs = QTabWidget()
+        self.reports_tabs.addTab(self.sessions_page, 'Session History')
+        self.reports_tabs.addTab(self.alerts_tabs, 'Alerts & Violations')
+        self.reports_tabs.addTab(self.events_tabs, 'Event History')
+        from ui.reports_page import PeriodReportPage
+        self.period_reports = []
+        for kind, title in [('daily','Daily Reports'),('weekly','Weekly Reports'),('monthly','Monthly Reports')]:
+            page = PeriodReportPage(kind)
+            page.requested.connect(self.reports_page.requested)
+            self.period_reports.append(page)
+            self.reports_tabs.addTab(page, title)
+        self.reports_tabs.addTab(self.reports_page, 'PDF Export')
+        for page in (self.live_page,self.evidence_browser,self.reports_tabs,self.configuration):
             self.stack.addWidget(page)
         self.enterprise.employees.history_requested.connect(self.employee_history)
         self.navigate(0)
@@ -162,7 +221,7 @@ class MainWindow(QMainWindow):
                 side.addWidget(label("  " + ("OPERATIONS" if i == 0 else "CONFIGURATION"),
                                      "color:#8ca5c8;font-weight:600;font-size:10px;letter-spacing:1.5px;"))
                 side.addSpacing(5)
-            if i == 6:
+            if i == 3:
                 side.addStretch()
             btn = QPushButton(icon(key, "#c4d1e5"), "  " + title, objectName="nav")
             btn.setCheckable(True)
@@ -198,7 +257,6 @@ class MainWindow(QMainWindow):
         row.addStretch()
         self.start_button=QPushButton('Start Monitoring')
         self.stop_button=QPushButton('Stop Monitoring');self.stop_button.setEnabled(False)
-        row.addWidget(self.start_button);row.addWidget(self.stop_button)
         if self.db.directory.name == "video-tests":
             row.addWidget(label("VIDEO TEST", "font-size:11px;color:#995600;font-weight:700;"))
         self.health = QLabel()
@@ -213,11 +271,30 @@ class MainWindow(QMainWindow):
 
     def employee_history(self, employee):
         self.enterprise.visits.search.setText(employee)
-        self.enterprise.audit.setCurrentWidget(self.enterprise.visits)
-        self.navigate(self.stack.indexOf(self.enterprise.audit))
+        self.sessions_page.setCurrentWidget(self.enterprise.visits)
+        self.reports_tabs.setCurrentWidget(self.sessions_page)
+        self.navigate(2)
+
+    def open_alerts(self):
+        self.reports_tabs.setCurrentWidget(self.alerts_tabs)
+        self.alerts_tabs.setCurrentWidget(self.violations_history)
+        self.violations_history.refresh()
+        self.navigate(2)
+        if self.violations_history.grid.rowCount():
+            self.violations_history.grid.selectRow(0)
+            self.violations_history.detail()
+
+    def show_live_alert(self, name):
+        self.live_alert_button.setText('Alerts: ' + str(getattr(self, '_alert_count', 0) + 1) + '  •  ' + name)
+        self._alert_count = getattr(self, '_alert_count', 0) + 1
+        self.live_alert_button.setStyleSheet('color:#fecaca;background:#4b1d29;border:1px solid #9f354b;')
 
     def navigate(self, index):
+        if not 0 <= index < len(NAV):
+            return
         self.stack.setCurrentIndex(index)
+        if index == 1:
+            self.evidence_browser.refresh_category(self.evidence_browser.tabText(self.evidence_browser.currentIndex()))
         for i, btn in enumerate(self.buttons):
             btn.setChecked(index == i)
             btn.setIcon(icon(NAV[i][0], "#ffffff" if index == i else "#c4d1e5"))
@@ -249,6 +326,11 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Cannot save settings", str(exc))
             return
         self.cfg.update(deepcopy(new_cfg))
+        for name in removed:
+            self.live.remove_camera(name)
+            self.camera_states.pop(name, None)
+        if removed:
+            self.update_health()
         for page in self.enterprise.config_pages:
             page.refresh()
         self.enterprise.regions.changed.emit()
@@ -308,6 +390,10 @@ class MainWindow(QMainWindow):
             self.export_requested.emit(kind, data, path)
 
     def set_camera(self, name, status, details):
+        if name not in self.cfg.get('cameras', {}):
+            self.camera_states.pop(name, None)
+            self.update_health()
+            return
         self.camera_states[name] = status
         if name in self.live.cameras:
             self.live.set_camera(name, status, details)
@@ -326,8 +412,9 @@ class MainWindow(QMainWindow):
                     if status not in ("Loaded", "OpenCV candidates") and (name != "door" or status != "Disabled")]
         if self.system_fault:
             problems.append(self.system_fault)
-        if any(state != "Live" for state in self.camera_states.values()):
-            problems.append("Check camera connections")
+        for name, state in self.camera_states.items():
+            if state != "Live":
+                problems.append(f"{name.replace('_', ' ').title()} camera: {state}")
         display = "System healthy"
         if problems:
             display = "MODEL MISSING" if "Missing" in self.model_states.values() else "Check system"
@@ -335,7 +422,7 @@ class MainWindow(QMainWindow):
             display = "System alert"
         self.health.setText(display)
         self.health.setToolTip("\n".join(problems))
-        bg, fg = ("#fff3dc", "#995304") if problems else ("#def8ed", "#047252")
+        bg, fg = ("#4a3217", "#ffd38b") if problems else ("#173d34", "#9ce6bd")
         self.health.setStyleSheet(f"background:{bg};color:{fg};padding:6px 9px;border-radius:6px;"
                                   "font-weight:600;font-size:11px;")
 
