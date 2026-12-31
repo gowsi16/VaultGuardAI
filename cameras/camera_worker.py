@@ -74,6 +74,8 @@ class CameraWorker(QThread):
                             receiver.connection(name, "Live", describe(frame, fps or source.fps))
                             last_status = now
             except Exception as exc:
+                if stopping.is_set():
+                    return
                 # Backend exceptions can contain credentials, file names or camera URLs.
                 info = ("Cannot read video. Check file and offset." if recorded else
                         "Camera unavailable. Check device, URL and credentials.")
@@ -103,6 +105,7 @@ class PlaybackWorker(QThread):
     def __init__(self, receiver, cameras, inference_fps):
         super().__init__()
         self.receiver, self.cameras, self.inference_fps = receiver, cameras, inference_fps
+        self.cancelled = Event()
         self.setObjectName("synchronized-playback")
 
     def run(self):
@@ -121,7 +124,8 @@ class PlaybackWorker(QThread):
         origin = datetime.now().astimezone()
         tick = 0
         previous = None
-        while not receiver.stopping.is_set():
+        stopping = StopSignal(receiver.stopping, self.cancelled)
+        while not stopping.is_set():
             elapsed = tick / fps
             pair = {name: video.at(elapsed) for name, video in videos.items()}
             if any(frame is None for frame in pair.values()):
@@ -131,11 +135,11 @@ class PlaybackWorker(QThread):
                     else:
                         receiver.connection(name, "Offline", "Check both recordings and time offsets.")
                 return
-            if previous is not None and receiver.stopping.wait(max(0, previous + 1 / fps - monotonic())):
+            if previous is not None and stopping.wait(max(0, previous + 1 / fps - monotonic())):
                 return
             previous = monotonic()
             receiver.consumed.clear()
-            if receiver.stopping.is_set():
+            if stopping.is_set():
                 return
             receiver.publish(pair, origin + timedelta(seconds=elapsed))
             if tick == 0:
@@ -144,5 +148,6 @@ class PlaybackWorker(QThread):
                     receiver.connection(name, "Live", info)
             # Wait for the inference consumer, even during model loading. Only
             # take() acknowledges a pair, so previews cannot advance playback.
-            receiver.consumed.wait()
+            while not stopping.is_set() and not receiver.consumed.wait(.1):
+                pass
             tick += 1

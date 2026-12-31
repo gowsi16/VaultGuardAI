@@ -3,7 +3,7 @@ from copy import deepcopy
 from datetime import datetime
 import json
 import uuid
-from core.rules import validate_rule, default_rules
+from core.rules import validate_rule, default_rules, primary_rules
 
 
 class EnterpriseStore:
@@ -147,15 +147,19 @@ class EnterpriseStore:
                        (datetime.now().astimezone().isoformat(), 'CONFIG_SAVED', f'{actor}: removed_cameras:{",".join(sorted(ids))}'))
 
     def seed(self, cfg):
-        if self.configs('zones'):
-            return
         self._seeding = True
+        existing_zones = {z['id'] for z in self.configs('zones')}
         for id_, name, vault in [('vault', 'Vault Room', True), ('entrance', 'Vault Entrance', False), ('branch', 'Branch Entrance', False)]:
-            self.save('zones', dict(id=id_, name=name, enabled=True, vault=vault))
+            if id_ not in existing_zones:
+                self.save('zones', dict(id=id_, name=name, enabled=True, vault=vault))
             for rule in default_rules(id_):
                 if not vault and rule['name'] in ('Maximum occupancy', 'Minimum occupancy', 'Unverified entry', 'Possible tailgating', 'Dwell exceeded'):
                     rule['enabled'] = False
-                self.save('rules', rule)
+                if not any(r['id'] == rule['id'] for r in self.configs('rules')):
+                    self.save('rules', rule)
+            for rule in primary_rules(dict(id=id_, zone_type='vault_inside' if vault else 'vault_entrance')):
+                if not any(r['id'] == rule['id'] for r in self.configs('rules')):
+                    self.save('rules', rule)
         taken = set()
         for name in cfg['cameras']:
             zone_id = name if name in ('vault', 'entrance', 'branch') and name not in taken else next((z for z in ('entrance', 'vault', 'branch') if z not in taken), None)

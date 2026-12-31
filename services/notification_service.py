@@ -16,7 +16,7 @@ class NotificationService(QObject):
         if alerts and alerts[-1]["id"] != self.latest:
             self.latest = alerts[-1]["id"]
             self.window.statusBar().showMessage(f"{session['id']}    •    {alerts[-1]['name']}", 10000)
-            self.window.show_live_alert(alerts[-1]['name'])
+            self.window.show_live_alert(alerts[-1]['name'], legacy=True)
             if self.window.stack.currentIndex() == 2:
                 self.window.alerts.refresh()
         if self.window.stack.currentIndex() == 2:

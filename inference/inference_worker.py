@@ -64,9 +64,6 @@ class InferenceWorker(QThread):
                               ("face", FaceDetector), ("door", DoorDetector)):
             if self.stopping.is_set():
                 return
-            if name == 'id_card' and self.cfg.get('_phase2'):
-                self.model_status.emit(name, 'OpenCV candidates')
-                continue
             try:
                 model = factory(self.root, self.cfg)
                 if model.status == "Loaded":
@@ -151,6 +148,10 @@ class InferenceWorker(QThread):
             if x2<=x1 or y2<=y1:continue
             for face in self.detect('face',obs.frame[y1:y2,x1:x2]) or []:
                 obs.faces.append((face[0]+x1,face[1]+y1,face[2]+x1,face[3]+y1,*face[4:]))
+        # A trained detector, when configured and available, is authoritative for
+        # card boxes. OpenCV candidates remain a separate review-only fallback.
+        if 'id_card' in self.models:
+            obs.cards.extend(self.detect('id_card', obs.frame) or [])
         region=self.cfg['roi'][name].get('presentation')
         monitor=getattr(self.sessions,'person_monitor',None)
         if monitor:

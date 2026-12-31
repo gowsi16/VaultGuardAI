@@ -89,6 +89,8 @@ Configure cameras using RTSP URLs and draw monitoring regions directly on camera
 | Reports | Review sessions, alerts and PDF reports |
 | Configuration | Configure cameras, RFID, zones and SOP rules |
 
+Live Monitoring defaults to Unified Monitoring; select Camera Monitoring or RFID Monitoring before starting a session (stop the active session before changing modes). Evidence groups entry and exit, face, ID card, violation, and recording files, while the All Evidence Records tab retains the complete audit view. Reports includes session history, alerts and violations, event history, daily, weekly, and monthly reports, and PDF export. Configuration includes General Settings, Camera Setup, Zone & ROI Setup, RFID Setup, SOP Rules, Recording & Storage, and System Health. Historical records stay in the existing SQLite database.
+
 ---
 
 ## Technology Stack
@@ -239,7 +241,7 @@ Calibrate the regions using the final camera position and resolution.
 
 Configure the reader using supported connection methods and map antenna observations to the appropriate zones.
 
-The sidebar RFID Monitor includes native Qt live, configuration, presence, history and diagnostics tabs. See [RFID installation and mapping](docs/RFID.md) for the Windows x86 bridge build, reader connection, and antenna setup.
+**Configuration → RFID Setup** contains the native Qt reader configuration, standalone inventory, presence, history and diagnostics tabs. See [RFID installation and mapping](docs/RFID.md) for the Windows x86 bridge build, reader connection, and antenna setup.
 
 Available functionality depends on the installed SDK and reader adapter.
 

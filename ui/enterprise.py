@@ -172,6 +172,10 @@ class ConfigPage(QWidget):
         self.table, self.store, self.cfg = table, store, cfg
         layout = QVBoxLayout(self)
         layout.addWidget(QLabel(table.replace('_', ' ').title(), objectName='title'))
+        self.counts = QLabel()
+        if table == 'rules':
+            self.counts.setObjectName('subtitle')
+            layout.addWidget(self.counts)
         self.search = QLineEdit(); self.search.setPlaceholderText('Search configuration')
         self.search.textChanged.connect(self.refresh); layout.addWidget(self.search)
         toolbar = QHBoxLayout()
@@ -200,6 +204,14 @@ class ConfigPage(QWidget):
 
     def refresh(self):
         self.records = [v for v in self.store.configs(self.table) if self.search.text().lower() in json.dumps(v).lower()]
+        if self.table == 'rules':
+            all_rules = self.store.configs('rules')
+            primary = [r for r in all_rules if r.get('primary', False)]
+            enabled = [r for r in primary if r.get('enabled', False)]
+            assignments = sum(bool(r.get('zone_id')) for r in primary if r.get('enabled', False))
+            unavailable = [r for r in all_rules if str(r.get('availability','')).startswith('Unavailable')]
+            definitions = len({r.get('name') for r in primary})
+            self.counts.setText(f"Rule definitions: {definitions}   Enabled rules: {len(enabled)}   Zone assignments: {assignments}   Unavailable rules: {len(unavailable)}")
         keys = [key for key, _ in DEFINITIONS[self.table]]
         self.grid.setColumnCount(len(keys)); self.grid.setHorizontalHeaderLabels(keys)
         self.grid.setRowCount(len(self.records))
@@ -283,11 +295,14 @@ class ConfigPage(QWidget):
 
 class RegionsPage(QWidget):
     changed = Signal()
+    preview_requested = Signal(str)
     KINDS = ('detection', 'approach', 'rfid', 'presentation', 'outside', 'transition', 'inside', 'line', 'restricted', 'exclusion', 'entry_line', 'exit_line', 'direction')
 
     def __init__(self, store, cfg):
         super().__init__()
         self.store, self.cfg = store, cfg
+        self._loaded_camera = None
+        self._camera_statuses = {}
         layout = QVBoxLayout(self)
         row = QHBoxLayout()
         self.camera = QComboBox(); self.camera.addItems(cfg['cameras']); row.addWidget(self.camera)
@@ -302,12 +317,48 @@ class RegionsPage(QWidget):
         self.camera.currentTextChanged.connect(self.load); self.kind.currentTextChanged.connect(self.load)
         self.load()
 
+    def showEvent(self, event):
+        super().showEvent(event)
+        cam = self.camera.currentText()
+        if cam:
+            self.preview_requested.emit(cam)
+
+    def sync_cameras(self, cfg):
+        self.cfg = cfg
+        current = self.camera.currentText()
+        names = list(cfg.get('cameras', {}))
+        self.camera.blockSignals(True)
+        self.camera.clear()
+        self.camera.addItems(names)
+        if current in names:
+            self.camera.setCurrentText(current)
+        elif names:
+            self.camera.setCurrentIndex(0)
+        self.camera.blockSignals(False)
+        self.load()
+
+    def set_camera_status(self, name, status, details=""):
+        self._camera_statuses[name] = (status, details)
+        if name == self.camera.currentText():
+            self.canvas.set_status(status, details)
+
     def load(self):
+        cam = self.camera.currentText()
+        changed_camera = cam != self._loaded_camera
+        self._loaded_camera = cam
         line = self.kind.currentText() in ('entry_line', 'exit_line', 'direction', 'line')
         key = 'line' if line else 'entrance'
         value = next((v for v in self.store.configs('detection_regions') if v['id'] == self.identity()), None)
         self.canvas.shapes = {key: deepcopy(value['points']) if value else [], 'ignored': []}
-        self.canvas.selected = key; self.canvas.dragging = None; self.canvas.update()
+        self.canvas.selected = key; self.canvas.dragging = None; self.canvas.moving = None
+        if changed_camera:
+            self.canvas.set_frame(None)
+            status, details = self._camera_statuses.get(cam, ("", ""))
+            if status:
+                self.canvas.set_status(status, details)
+            if cam:
+                self.preview_requested.emit(cam)
+        self.canvas.update()
 
     def identity(self):
         return self.camera.currentText() + '-' + self.kind.currentText()

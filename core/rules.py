@@ -182,6 +182,7 @@ def phase2_rules(zone):
             duration=3 if n==31 else 0, grace=0, cooldown=0 if n==16 else 30,
             severity='Warning', actions=['notification', 'snapshot', 'violation'], evidence=True,
             schedule={}, enabled=n in supported and n!=13 and (n not in (4,12,15,16,17,18,19,20,21,22) or zone.get('zone_type')=='vault_entrance'),
+            primary=False, rule_group='Legacy',
             availability='Available' if n in supported else 'Unavailable: required observation not implemented')
 
 
@@ -205,4 +206,34 @@ def default_rules(zone):
         yield dict(id=f'{zone}-R{n+1:02}', name=name, description=name, zone_id=zone,
                    camera_id='', trigger=trigger, logic='AND', conditions=[dict(field=field, operator=op, value=value)] + extra,
                    duration=0, grace=grace, cooldown=30, severity=severity,
-                   actions=['violation', 'snapshot'], evidence=True, schedule={}, enabled=True)
+                   actions=['violation', 'snapshot'], evidence=True, schedule={}, enabled=True,
+                   primary=False, rule_group='Legacy')
+
+
+def primary_rules(zone):
+    """The one-definition-per-type vault catalog used for new configuration."""
+    specs = [
+        ('RFID Missing at Entry','person_entered',[c for c in ({'field':'rfid_valid','operator':'Equal to','value':False},)]),
+        ('Extra RFID Detected','tick',[{'field':'extra_credentials','operator':'Greater than','value':0}]),
+        ('RFID Association Uncertain','tick',[{'field':'association_uncertain','operator':'Equal to','value':True}]),
+        ('RFID Reuse','rfid_detected',[{'field':'credential_reuse','operator':'Equal to','value':True}]),
+        ('RFID Presence Lost Inside','tick',[{'field':'presence_lost','operator':'Equal to','value':True}]),
+        ('RFID and Person Count Mismatch','tick',[{'field':'occupancy_mismatch','operator':'Equal to','value':True}]),
+        ('Single Person Inside','tick',[{'field':'occupancy','operator':'Equal to','value':1}]),
+        ('Maximum Occupancy Exceeded','tick',[{'field':'occupancy','operator':'Greater than','value':4}]),
+        ('Excessive Dwell Time','tick',[{'field':'dwell','operator':'Greater than','value':600}]),
+        ('Outside Operating Hours','person_entered',[{'field':'outside_hours','operator':'Equal to','value':True}]),
+        ('Person Remaining After Closing','tick',[{'field':'after_closing','operator':'Equal to','value':True},{'field':'occupancy','operator':'Greater than','value':0}]),
+        ('Missing Exit','tick',[{'field':'missing_exit','operator':'Equal to','value':True}]),
+        ('Occupied During Startup','tick',[{'field':'startup_occupied','operator':'Equal to','value':True}]),
+        ('Occupancy Mismatch','tick',[{'field':'occupancy_mismatch','operator':'Equal to','value':True}]),
+        ('Monitoring Gap','tick',[{'field':'monitoring_gap','operator':'Equal to','value':True}]),
+        ('Entry Evidence Incomplete','person_entered',[{'field':'incomplete_evidence','operator':'Equal to','value':True}]),
+    ]
+    for n, (name, trigger, conditions) in enumerate(specs, 1):
+        yield dict(id=f"primary-{zone['id']}-R{n:02}", name=name, description=name,
+            why='Primary vault monitoring rule.', zone_id=zone['id'], camera_id='', trigger=trigger,
+            logic='AND', conditions=conditions, duration=3 if n in (6,14) else 0, grace=0,
+            cooldown=30, severity='Warning', actions=['notification','violation'], evidence=True,
+            schedule={}, enabled=zone.get('zone_type') in ('vault_inside','vault_entrance') or zone.get('id')=='vault',
+            primary=True, rule_group='Primary', availability='Available')

@@ -30,6 +30,7 @@ class EnterpriseRuntime(QObject):
         self.reader_status = {}
         self.reports = ThreadPoolExecutor(1, thread_name_prefix='individual-reports')
         self.health_pool = ThreadPoolExecutor(1, thread_name_prefix='system-health')
+        self.camera_pool = ThreadPoolExecutor(2, thread_name_prefix='camera-ops')
         self.notice.connect(runtime.window.statusBar().showMessage)
         runtime.sessions.action_event.connect(self.action)
         self.timer = QTimer(self); self.timer.setInterval(250); self.timer.timeout.connect(self.poll)
@@ -143,14 +144,17 @@ class EnterpriseRuntime(QObject):
             camera.visible = sum(p['track'].startswith(name+':') and p['tracking']=='Tracked' for p in state['people'])
             if self.runtime.cfg.get('_phase2'):
                 records=[p for p in state['people'] if p['track'].startswith(name+':')]
-                camera.diagnostic_text = ('\n'.join(f"{self.runtime.labels[p['track']]} | RFID: {p['rfid']} | Dwell: {p['dwell']} s | {p['instruction']}" for p in records[:4]) or 'No active tracked persons')
-                camera.diagnostic_text += '\nRFID readers: ' + (', '.join(f'{name} {status}' for name,status in self.reader_status.items()) or 'Not configured')
+                text = ('\n'.join(f"{self.runtime.labels[p['track']]} | RFID: {p['rfid']} | Dwell: {p['dwell']} s | {p['instruction']}" for p in records[:4]) or 'No active tracked persons')
+                text += '\nRFID readers: ' + (', '.join(f'{rname} {status}' for rname, status in self.reader_status.items()) or 'Not configured')
+                camera.workflow_diagnostic_text = text
+                camera.diagnostic_text = text
                 camera.info.hide()
             camera.repaint_views()
 
     def reload(self):
         if not self.ready: return
         from copy import deepcopy
+        from ui.dashboard import _build_regions
         self.runtime.cfg['roi'] = deepcopy(self.runtime.window.cfg.get('roi', self.runtime.cfg['roi']))
         if hasattr(self.runtime.sessions, 'person_monitor'):
             self.runtime.sessions.person_monitor.cfg['roi'] = deepcopy(self.runtime.cfg['roi'])
@@ -164,9 +168,13 @@ class EnterpriseRuntime(QObject):
         self.submit(self.runtime.sessions.person_monitor.reload)
         regions = self.pages.store.configs('detection_regions')
         for name, camera in self.runtime.window.live.cameras.items():
-            camera.regions = [r for r in regions if r['camera_id']==name]
-            if not camera.regions:
-                camera.regions = [dict(kind=k, points=v) for k,v in self.runtime.cfg['roi'].get(name, {}).items() if k not in ('reverse','ignored') and isinstance(v, list) and v]
+            roi_cfg = self.runtime.cfg['roi'].get(name, {})
+            combined = _build_regions(roi_cfg)
+            reverse = bool(roi_cfg.get('reverse', False))
+            for r in regions:
+                if r['camera_id'] == name and r.get('points'):
+                    combined.append(dict(kind=r['kind'], points=r['points'], reverse=reverse))
+            camera.regions = combined
             camera.repaint_views()
         configs = {config['id']: config for config in self.pages.store.configs('rfid_readers')}
         for reader_id, adapter in list(self.adapters.items()):
@@ -351,6 +359,10 @@ class EnterpriseRuntime(QObject):
     def resolve_exit(self, visit, event, reason):
         self.submit(self.runtime.sessions.person_monitor.resolve_exit, visit, event, reason, getpass.getuser())
 
+    def _submit_camera_op(self, function, *args):
+        self.pending = [f for f in self.pending if not f.done()]
+        self.pending.append(self.camera_pool.submit(function, *args))
+
     def test_camera(self, name, config):
         def check():
             from cameras.video_source import VideoSource
@@ -366,15 +378,14 @@ class EnterpriseRuntime(QObject):
                 message = f'{name}: connection test failed; check source and credentials.'
                 self.test_finished.emit(name, False, message)
                 return message
-        if len(self.pending) < 16:
-            self.pending.append(self.reports.submit(check))
+        self._submit_camera_op(check)
 
     def connect_camera(self, name, config):
         self.runtime.ensure_preview()
-        self.submit(self.runtime.cameras.reconnect, name, config, True)
+        self._submit_camera_op(self.runtime.cameras.reconnect, name, config, True)
 
     def disconnect_camera(self, name):
-        self.submit(self.runtime.cameras.disconnect, name)
+        self._submit_camera_op(self.runtime.cameras.disconnect, name)
 
     def report(self, kind, reference, path):
         if len(self.pending) < 16:
@@ -394,6 +405,8 @@ class EnterpriseRuntime(QObject):
 
     def phase2_report(self,kind,reference,path):
         from services.phase2_reports import export as phase2_export
+        for page in [self.runtime.window.reports_page, *self.runtime.window.period_reports]:
+            page.progress.setText(f'Generating {kind} report...')
         def _run():
             try:
                 out = phase2_export(self.runtime.db, kind, reference, path)
@@ -408,6 +421,7 @@ class EnterpriseRuntime(QObject):
     def stop(self):
         self.timer.stop()
         for adapter in self.adapters.values(): adapter.close()
+        self.camera_pool.shutdown(wait=True)
         self.health_pool.shutdown(wait=True)
         self.reports.shutdown(wait=True)
         for future in self.pending:

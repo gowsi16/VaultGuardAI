@@ -128,11 +128,11 @@ class ModelSettings(SettingsPage):
         label = self.status[name]
         label.setText("MODEL MISSING" if status == "Missing" else status)
         text, bg = {
-            "Loaded": ("#067a56", "#e2f7ef"),
-            "Missing": ("#9a5805", "#fff4de"),
-            "Invalid": ("#b52137", "#fff0f1"),
-            "Loading failed": ("#b52137", "#fff0f1"),
-        }.get(status, ("#586984", "#edf2f9"))
+            "Loaded": ("#9ce6bd", "#173d34"),
+            "Missing": ("#ffd38b", "#4a3217"),
+            "Invalid": ("#fecaca", "#4b1d29"),
+            "Loading failed": ("#fecaca", "#4b1d29"),
+        }.get(status, ("#b8cbe3", "#26364c"))
         label.setStyleSheet(f"color:{text};background:{bg};border-radius:8px;"
                             "font-size:11px;font-weight:600;padding:5px;")
 

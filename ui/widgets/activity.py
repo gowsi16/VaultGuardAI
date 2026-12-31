@@ -11,16 +11,16 @@ from PySide6.QtWidgets import (
 from ui.icons import icon
 
 STATUS = {
-    "DONE": ("#0a805c", "#ddf7ed"),
-    "IN PROGRESS": ("#1d5ad2", "#eaf2ff"),
-    "PENDING": ("#647387", "#eff3f7"),
-    "SKIPPED": ("#b5520d", "#fff0db"),
-    "FAILED": ("#c33039", "#fee8e9"),
-    "INCOMPLETE": ("#b5520d", "#fff0db"),
-    "UNAVAILABLE": ("#647387", "#eff3f7"),
-    "ALERT": ("#c33039", "#fee8e9"),
-    "REVIEW REQUIRED": ("#8236b6", "#f4ebff"),
-    "CANCELLED": ("#647387", "#eff3f7"),
+    "DONE": ("#9ce6bd", "#173d34"),
+    "IN PROGRESS": ("#a9c8ff", "#20365c"),
+    "PENDING": ("#b8cbe3", "#26364c"),
+    "SKIPPED": ("#ffd38b", "#4a3217"),
+    "FAILED": ("#fecaca", "#4b1d29"),
+    "INCOMPLETE": ("#ffd38b", "#4a3217"),
+    "UNAVAILABLE": ("#b8cbe3", "#26364c"),
+    "ALERT": ("#fecaca", "#4b1d29"),
+    "REVIEW REQUIRED": ("#e1bcff", "#3e2553"),
+    "CANCELLED": ("#b8cbe3", "#26364c"),
 }
 
 

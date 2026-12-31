@@ -19,7 +19,7 @@ def _point(roi, box, shape):
 
 def in_vault(roi: dict, box: tuple, shape: tuple) -> bool:
     point = _point(roi, box, shape)
-    inside = "outside" if roi["reverse"] else "inside"
+    inside = "outside" if roi.get("reverse", False) else "inside"
     return point is not None and contains(roi[inside], point)
 
 
@@ -117,7 +117,7 @@ class CrossingEngine:
         if self.require_body and body is not None and not contains(self.roi[zone],body):
             return None
         track.arm(zone, distance)
-        return "ENTRY" if inside != self.roi["reverse"] else "EXIT"
+        return "ENTRY" if inside != self.roi.get("reverse", False) else "EXIT"
 
     def observe(self, at: datetime, tracks: dict[int, tuple], shape: tuple) -> list[tuple[int, str]]:
         if self._last_frame is not None and at <= self._last_frame:

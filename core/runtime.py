@@ -45,12 +45,18 @@ class Runtime(QObject):
             psutil.cpu_percent()
             window.metrics.show()
         self.shown = {}
+        self.roi_shown = {}
+        self.regions_shown = {}
+        self.camera_health = {}
         self.overlays = {}
         self.labels = {}
         self.timer = QTimer(self)
         self.timer.setInterval(40)
         self.timer.timeout.connect(self.render)
         self.enterprise = EnterpriseRuntime(self)
+        window.camera_page.preview_requested.connect(self.sync_preview)
+        window.enterprise.regions.preview_requested.connect(self.sync_preview)
+        window.settings_applied.connect(self.apply_settings)
 
     def _new_inference(self):
         worker = InferenceWorker(self.root, self.cfg, self.cameras, self.sessions)
@@ -118,6 +124,8 @@ class Runtime(QObject):
         self.timer.stop()
         self.overlays.clear()
         self.shown.clear()
+        self.roi_shown.clear()
+        self.regions_shown.clear()
         self.labels.clear()
         if uses_cameras(mode):
             self.inference.stop()
@@ -152,6 +160,45 @@ class Runtime(QObject):
             self.timer.start()
 
     @Slot(str)
+    def sync_preview(self, name):
+        if not name or self.closed:
+            return
+        latest = self.cameras.latest(name)
+        frame = latest[2] if latest is not None else None
+        seq = latest[0] if latest is not None else None
+        status_info = self.camera_health.get(name)
+        cam_page = self.window.camera_page
+        if name in cam_page.cameras and cam_page.current_camera() == name:
+            if frame is not None:
+                cam_page.set_frame(name, frame)
+                self.roi_shown[name] = seq
+            elif status_info:
+                cam_page.cameras[name].editor.canvas.set_status(*status_info)
+        regions = self.window.enterprise.regions
+        if regions.camera.currentText() == name:
+            if frame is not None:
+                regions.canvas.set_frame(frame)
+                self.regions_shown[name] = seq
+            elif status_info:
+                regions.set_camera_status(name, *status_info)
+
+    @Slot(dict)
+    def apply_settings(self, new_cfg):
+        self.cfg.update(deepcopy(new_cfg))
+        if not self.started:
+            self.cameras.cameras = deepcopy(new_cfg.get("cameras", {}))
+        else:
+            self.cameras.cameras.update(deepcopy(new_cfg.get("cameras", {})))
+        if hasattr(self.sessions, "cfg"):
+            self.sessions.cfg["roi"] = deepcopy(new_cfg.get("roi", {}))
+            self.sessions.cfg["cameras"] = deepcopy(new_cfg.get("cameras", {}))
+        if hasattr(self.sessions, "person_monitor"):
+            self.sessions.person_monitor.cfg["roi"] = deepcopy(new_cfg.get("roi", {}))
+            self.sessions.person_monitor.cfg["cameras"] = deepcopy(new_cfg.get("cameras", {}))
+        self.enterprise.reload()
+        self.sync_preview(self.window.camera_page.current_camera() if self.window.camera_page.cameras else "")
+
+    @Slot(str)
     def export_done(self, message):
         self.window.statusBar().showMessage(message, 8000)
 
@@ -167,11 +214,20 @@ class Runtime(QObject):
         if status != "Live":
             self.overlays.pop(name, None)
             self.shown.pop(name, None)
+            self.roi_shown.pop(name, None)
+            self.regions_shown.pop(name, None)
             if name in self.inference.lost:
                 self.inference.lost[name].set()
             self.sessions.interrupt(name, status)
             self.window.clear_frame(name)
-        self.window.set_camera(name, 'Offline' if status in ('Disconnected', 'Frozen') else status, details)
+        ui_status = 'Offline' if status in ('Disconnected', 'Frozen') else status
+        self.camera_health[name] = (status if status == 'Disconnected' else ui_status, details)
+        self.window.set_camera(name, ui_status, details)
+        if status == 'Disconnected':
+            if name in self.window.camera_page.cameras:
+                self.window.camera_page.cameras[name].editor.canvas.set_status('Disconnected', details)
+            if hasattr(self.window.enterprise, 'regions'):
+                self.window.enterprise.regions.set_camera_status(name, 'Disconnected', details)
 
     @Slot(float, float)
     def measured(self, fps, latency):
@@ -198,15 +254,32 @@ class Runtime(QObject):
 
     def render(self):
         refreshed = False
-        for name in list(self.cameras.cameras):
+        cam_page = self.window.camera_page
+        active_roi_cam = cam_page.current_camera() if cam_page.cameras else None
+        regions = self.window.enterprise.regions
+        active_region_cam = regions.camera.currentText()
+        live_only = hasattr(self.window, 'live') and hasattr(self.window, 'camera_page')
+        for name in (set(self.cameras.cameras) | set(self.cameras.workers)):
             latest = self.cameras.latest(name)
-            if latest is not None and self.shown.get(name) != latest[0]:
-                self.shown[name] = latest[0]
+            if latest is None:
+                continue
+            seq, _ts, frame = latest
+            if self.shown.get(name) != seq:
+                self.shown[name] = seq
                 boxes = [(*b[:4], self.labels.get(b[4], b[4]), *b[5:]) for b in self.overlays.get(name, [])]
-                self.window.set_frame(name, latest[2], boxes)
-                regions = self.window.enterprise.regions
-                if regions.isVisible() and regions.camera.currentText() == name:
-                    regions.canvas.set_frame(latest[2])
+                if live_only:
+                    if name in self.window.live.cameras:
+                        self.window.live.set_frame(name, frame, boxes)
+                else:
+                    self.window.set_frame(name, frame, boxes)
+                refreshed = True
+            if name == active_roi_cam and cam_page.isVisible() and self.roi_shown.get(name) != seq:
+                self.roi_shown[name] = seq
+                cam_page.set_frame(name, frame)
+                refreshed = True
+            if name == active_region_cam and regions.isVisible() and self.regions_shown.get(name) != seq:
+                self.regions_shown[name] = seq
+                regions.canvas.set_frame(frame)
                 refreshed = True
         if self.sampling:
             self.displayed += int(refreshed and self.window.stack.currentIndex() in (0, 1))

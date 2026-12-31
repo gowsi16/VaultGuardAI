@@ -19,6 +19,7 @@ class CameraManager(QObject):
         self.inference_fps = cfg["system"]["inference_fps"]
         self.workers = []
         self.worker_lock = Lock()
+        self.op_locks = {}
         self.stopping = Event()
         self.terminated = Event()
         self.consumed = Event()
@@ -97,8 +98,9 @@ class CameraManager(QObject):
             with self.lock:
                 self.pending.discard(name)
                 self.frames.pop(name, None)
-                self.samples[name].clear()
-        if not self.stopping.is_set():
+                if name in self.samples:
+                    self.samples[name].clear()
+        if not self.stopping.is_set() and not self.terminated.is_set():
             self.status.emit(name, state, details)
 
     def publish(self, images, stamp):
@@ -106,12 +108,12 @@ class CameraManager(QObject):
         now = monotonic()
         with self.lock:
             for name, frame in images.items():
-                self.sequences[name] += 1
+                self.sequences[name] = self.sequences.get(name, 0) + 1
                 self.frames[name] = (self.sequences[name], stamp, frame)
                 if name in self.pending:
-                    self.dropped[name] += 1
+                    self.dropped[name] = self.dropped.get(name, 0) + 1
                 self.pending.add(name)
-                samples = self.samples[name]
+                samples = self.samples.setdefault(name, deque(maxlen=240))
                 samples.append(now)
                 while len(samples) > 2 and now - samples[0] > 2:
                     samples.popleft()
@@ -134,40 +136,46 @@ class CameraManager(QObject):
         for worker in removed:
             worker.wait()
 
+    def _op_lock(self, name):
+        with self.worker_lock:
+            return self.op_locks.setdefault(name, Lock())
+
     def reconnect(self, name, camera_cfg=None, allow_direct_url=False):
         if self.synchronized:
             raise ValueError('Restart monitoring to restart synchronized playback.')
         if self.terminated.is_set():
             return
-        self.stopping.clear()
-        if camera_cfg is not None:
-            with self.lock:
-                self.cameras[name] = deepcopy(camera_cfg)
-                self.sequences.setdefault(name, 0)
-                self.dropped.setdefault(name, 0)
-                self.samples.setdefault(name, deque(maxlen=240))
-        if name not in self.cameras:
-            return
-        self._stop_worker(name)
-        if self.terminated.is_set() or self.stopping.is_set():
-            return
-        camera = deepcopy(self.cameras[name])
-        if camera['type'] == 'disabled':
-            self.connection(name, 'Disabled', 'Disabled in camera configuration')
-            return
-        self.connection(name, 'Connecting', 'Operator requested connection')
-        worker = CameraWorker(self, name, camera, allow_direct_url=allow_direct_url)
-        with self.worker_lock:
+        with self._op_lock(name):
+            self.stopping.clear()
+            if camera_cfg is not None:
+                with self.lock:
+                    self.cameras[name] = deepcopy(camera_cfg)
+                    self.sequences.setdefault(name, 0)
+                    self.dropped.setdefault(name, 0)
+                    self.samples.setdefault(name, deque(maxlen=240))
+            if name not in self.cameras:
+                return
+            self._stop_worker(name)
             if self.terminated.is_set() or self.stopping.is_set():
                 return
-            self.workers.append(worker)
-            worker.start()
+            camera = deepcopy(self.cameras[name])
+            if camera['type'] == 'disabled':
+                self.connection(name, 'Disabled', 'Disabled in camera configuration')
+                return
+            self.connection(name, 'Connecting', 'Operator requested connection')
+            worker = CameraWorker(self, name, camera, allow_direct_url=allow_direct_url)
+            with self.worker_lock:
+                if self.terminated.is_set() or self.stopping.is_set():
+                    return
+                self.workers.append(worker)
+                worker.start()
 
     def disconnect(self, name, reason='Disconnected by operator'):
         if self.synchronized:
             raise ValueError('Individual disconnection is unavailable in synchronized playback.')
-        self._stop_worker(name)
-        self.connection(name, 'Disconnected', reason)
+        with self._op_lock(name):
+            self._stop_worker(name)
+            self.connection(name, 'Disconnected', reason)
 
     def take(self):
         """Nonblocking, single-consumer read. Synchronized tests yield pairs or nothing."""

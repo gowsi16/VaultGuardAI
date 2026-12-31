@@ -1,6 +1,6 @@
 """Live monitoring dashboard. Only the two viewports are touched by frame delivery."""
 from PySide6.QtCore import Qt, Slot, QSize
-from PySide6.QtWidgets import QComboBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QSizePolicy, QVBoxLayout, QWidget, QTabWidget, QTableWidget, QTableWidgetItem
+from PySide6.QtWidgets import QComboBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QSizePolicy, QSplitter, QVBoxLayout, QWidget, QTabWidget, QTableWidget, QTableWidgetItem, QHeaderView
 from core.workflow_steps import STEPS
 from PySide6.QtGui import QColor, QIcon, QImageReader, QPixmap
 from pathlib import Path
@@ -10,6 +10,22 @@ from ui.icons import icon
 from ui.widgets.activity import Timeline, clock
 from ui.widgets.captures import CapturePanel
 from ui.widgets.live_camera import LiveCamera
+
+
+def _build_regions(roi):
+    roi = roi or {}
+    regions = []
+    reverse = bool(roi.get('reverse', False))
+    for kind, pts in roi.items():
+        if kind == 'reverse' or not isinstance(pts, list):
+            continue
+        if kind == 'ignored':
+            for poly in pts:
+                if poly:
+                    regions.append({'kind': 'ignored', 'points': poly})
+        elif pts:
+            regions.append({'kind': kind, 'points': pts, 'reverse': reverse})
+    return regions
 
 
 def duration(seconds):
@@ -58,32 +74,50 @@ class Dashboard(QWidget):
         self.evidence_directory = Path(directory).resolve()
         self.open_evidence = open_evidence
         self.sid = None
-        self.phase2 = cfg.get('_phase2',False)
+        self.phase2 = cfg.get('_phase2', False)
+        self._active_columns = None
         self.layout_main = QVBoxLayout(self)
         self.layout_main.setContentsMargins(0, 0, 0, 0)
-        self.layout_main.setSpacing(11)
+        self.layout_main.setSpacing(6)
         top = QHBoxLayout()
-        top.setSpacing(10)
+        top.setContentsMargins(0, 0, 0, 0)
+        top.setSpacing(8)
         self.metrics = [
-            Metric("Persons Detected", "users", "#2164db", "#e7f0ff"),
-            Metric("ID Cards Captured", "card", "#088267", "#dbf6ee"),
-            Metric("Faces Captured", "face", "#7c50ce", "#f0eaff"),
-            Metric("Persons Entered", "enter", "#2274cc", "#e6f2ff"),
-            Metric("Currently Inside", "inside", "#bc7007", "#fff2d9"),
-            Metric("Persons Exited", "exit", "#148172", "#ddf7f2"),
+            Metric("Persons Detected", "users", "#60a5fa", "#18304b"),
+            Metric("ID Cards Captured", "card", "#9ce6bd", "#173d34"),
+            Metric("Faces Captured", "face", "#e1bcff", "#3e2553"),
+            Metric("Persons Entered", "enter", "#60a5fa", "#18304b"),
+            Metric("Currently Inside", "inside", "#ffd38b", "#4a3217"),
+            Metric("Persons Exited", "exit", "#9ce6bd", "#173d34"),
         ]
         if self.phase2:
-            self.metrics = [Metric(title, glyph, '#60a5fa', '#18304b') for title,glyph in
-                [('Live Outside','users'),('Live Inside','inside'),('Entry','enter'),('Exit','exit')]]
+            self.metrics = [Metric(title, glyph, '#60a5fa', '#18304b') for title, glyph in
+                [('Live Outside', 'users'), ('Live Inside', 'inside'), ('Entry', 'enter'), ('Exit', 'exit')]]
             self.metrics[0].setToolTip("Distinct confirmed persons currently detected inside the configured Outside ROI (excluding vault inside).")
             self.metrics[1].setToolTip("Confirmed vault occupancy from crossings compared with Inside ROI observation.")
             self.metrics[2].setToolTip("Vault entry count during the current monitoring session.")
             self.metrics[3].setToolTip("Vault exit count during the current monitoring session.")
         for metric in self.metrics:
             top.addWidget(metric, 1)
-        self.layout_main.addLayout(top, 9)
-        views = QGridLayout()
-        views.setSpacing(12)
+        top_bar = QWidget()
+        top_bar.setLayout(top)
+        top_bar.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Maximum)
+        self.layout_main.addWidget(top_bar, 0)
+
+        self.splitter = QSplitter(Qt.Vertical)
+        self.splitter.setChildrenCollapsible(False)
+        self.splitter.setHandleWidth(8)
+        self.splitter.setStyleSheet(
+            "QSplitter::handle:vertical { background:#1e334e; border-radius:3px; margin:2px 80px; }"
+            "QSplitter::handle:vertical:hover { background:#38bdf8; }"
+        )
+
+        camera_pane = QWidget()
+        camera_pane.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        camera_pane.setMinimumHeight(140)
+        views = QGridLayout(camera_pane)
+        views.setContentsMargins(0, 0, 0, 0)
+        views.setSpacing(8)
         self.views = views
         self.cameras = {}
         self.empty_cameras = QFrame()
@@ -93,10 +127,11 @@ class Dashboard(QWidget):
         empty_label.setAlignment(Qt.AlignCenter)
         empty_label.setStyleSheet("color:#93a6bd; font-size:13px;")
         empty_layout.addWidget(empty_label)
+        rois = cfg.get('roi', {})
         for index, (name, source) in enumerate(cfg.get('cameras', {'entrance': {}, 'vault': {}}).items()):
             title = source.get('name', name.replace('_', ' ').title())
             camera = LiveCamera(title, cfg["system"]["overlay"])
-            camera.preview_size=tuple(source.get('preview_resolution',[1280,720]))
+            camera.regions = _build_regions(rois.get(name, {}))
             self.cameras[name] = camera
             if self.phase2:
                 camera.hide()
@@ -115,27 +150,44 @@ class Dashboard(QWidget):
             self.outside_filter.currentIndexChanged.connect(self._update_filtered_counts)
             self.outside_filter.setToolTip('Filter Live Outside by monitored area')
             self.metrics[0].text_layout.addWidget(self.outside_filter)
-        self.layout_main.addLayout(views, 48)
-        self._banner()
+        self.splitter.addWidget(camera_pane)
+
+        lower_pane = QWidget()
+        lower_pane.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        # The lower pane contains a banner, summary, tab bar and workflow
+        # selector before either view can scroll.  250 px keeps those controls
+        # visible at 768 px-high windows; the views absorb any remaining rows.
+        lower_pane.setMinimumHeight(250)
+        lower_layout = QVBoxLayout(lower_pane)
+        lower_layout.setContentsMargins(0, 0, 0, 0)
+        lower_layout.setSpacing(8)
+        self._banner(lower_layout)
         row = QHBoxLayout()
-        row.setSpacing(12)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(8)
         left = QVBoxLayout()
-        left.setSpacing(10)
+        left.setSpacing(8)
         self._session_summary(left)
         self.captures = CapturePanel(open_evidence, directory, audit)
         self.timeline = Timeline(open_evidence)
         if self.phase2:
             self.tabs = QTabWidget()
+            self.tabs.setMinimumHeight(128)
             self.tabs.addTab(self.timeline, "Live Activity")
             self.entry_snaps = QTableWidget(0, 7)
             self.entry_snaps.setHorizontalHeaderLabels(['Visit ID', 'Person ID', 'Entry date and time',
                                                          'Exit date and time', 'Dwell time', 'Entry snapshot', 'Exit snapshot'])
+            self.entry_snaps.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+            self.entry_snaps.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+            self.entry_snaps.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
             self.entry_snaps.horizontalHeader().setStretchLastSection(True)
             self.entry_snaps.verticalHeader().hide()
             self.entry_snaps.setEditTriggers(QTableWidget.NoEditTriggers)
             self.entry_snaps.itemClicked.connect(lambda item: open_evidence(item.data(Qt.UserRole)) if item.data(Qt.UserRole) else None)
             self.tabs.addTab(self.entry_snaps, "Entry & Exit Snaps")
             self.face_card_snaps = QListWidget()
+            self.face_card_snaps.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+            self.face_card_snaps.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
             self.face_card_snaps.itemClicked.connect(lambda item: open_evidence(item.data(Qt.UserRole)))
             self.face_card_snaps.itemDoubleClicked.connect(lambda item: open_evidence(item.data(Qt.UserRole)))
             self.tabs.addTab(self.face_card_snaps, "Face & ID Card Snaps")
@@ -148,8 +200,15 @@ class Dashboard(QWidget):
             self.person_selector.currentIndexChanged.connect(self._show_steps)
             right_layout.addWidget(self.person_selector)
             self.steps = QTableWidget(len(STEPS), 3)
-            self.steps.setHorizontalHeaderLabels(["Step", "Status", "Completed"])
-            self.steps.horizontalHeader().setStretchLastSection(True)
+            self.steps.setMinimumHeight(110)
+            self.steps.setHorizontalHeaderLabels(["Step", "Status", "Completed time"])
+            self.steps.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+            self.steps.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+            workflow_header = self.steps.horizontalHeader()
+            workflow_header.setSectionResizeMode(0, QHeaderView.Stretch)
+            workflow_header.setSectionResizeMode(1, QHeaderView.ResizeToContents)
+            workflow_header.setSectionResizeMode(2, QHeaderView.ResizeToContents)
+            workflow_header.setMinimumSectionSize(88)
             self.steps.verticalHeader().hide()
             self.steps.setEditTriggers(QTableWidget.NoEditTriggers)
             right_layout.addWidget(self.steps)
@@ -158,8 +217,58 @@ class Dashboard(QWidget):
             left.addWidget(self.timeline, 1)
             row.addLayout(left, 1)
             row.addWidget(self.captures, 1)
-        self.layout_main.addLayout(row, 35)
+        lower_layout.addLayout(row, 1)
+        self.splitter.addWidget(lower_pane)
+        self.splitter.setStretchFactor(0, 1)
+        self.splitter.setStretchFactor(1, 1)
+        self.splitter.setSizes([420, 300])
+        self.layout_main.addWidget(self.splitter, 1)
         self.update_state({})
+
+    def _columns_for_active(self, count):
+        if count == 3 and self.isVisible() and 0 < self.width() < 1260:
+            return 2
+        return preview_columns(count)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        active_count = len([c for c in self.cameras.values() if c.property('connected')]
+                           if self.phase2 else self.cameras)
+        if active_count == 3:
+            target = self._columns_for_active(3)
+            if target != self._active_columns:
+                self._layout_cameras()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._layout_cameras()
+
+    def sync_cameras(self, new_cfg):
+        cam_cfgs = new_cfg.get('cameras', {})
+        rois = new_cfg.get('roi', {})
+        for name in list(self.cameras):
+            if name not in cam_cfgs:
+                self.remove_camera(name)
+        for name, source in cam_cfgs.items():
+            if name not in self.cameras:
+                title = source.get('name', name.replace('_', ' ').title())
+                camera = LiveCamera(title, new_cfg.get('system', {}).get('overlay', True))
+                camera.regions = _build_regions(rois.get(name, {}))
+                self.cameras[name] = camera
+                if self.phase2:
+                    camera.hide()
+                else:
+                    camera.setProperty("connected", True)
+            else:
+                camera = self.cameras[name]
+                camera.regions = _build_regions(rois.get(name, {}))
+                camera.overlay.setChecked(bool(new_cfg.get('system', {}).get('overlay', True)))
+                camera.repaint_views()
+            if self.phase2 and hasattr(self, 'outside_filter'):
+                area = source.get('zone_id') or name
+                if area != 'vault' and source.get('count_category') != 'exclude' and self.outside_filter.findData(area) < 0:
+                    self.outside_filter.addItem(area.replace('_', ' ').title(), area)
+        self._layout_cameras()
 
     def _layout_cameras(self):
         active = ([camera for camera in self.cameras.values() if camera.property('connected')]
@@ -173,20 +282,25 @@ class Dashboard(QWidget):
         for row in range(max(4, len(self.cameras))):
             self.views.setRowStretch(row, 0)
         if not active:
+            self._active_columns = 1
             self.views.addWidget(self.empty_cameras, 0, 0)
             self.views.setColumnStretch(0, 1)
             self.views.setRowStretch(0, 1)
             self.empty_cameras.show()
             return
         self.empty_cameras.hide()
-        columns = preview_columns(len(active))
+        columns = self._columns_for_active(len(active))
+        self._active_columns = columns
         rows = (len(active) + columns - 1) // columns
         for col in range(columns):
             self.views.setColumnStretch(col, 1)
         for r in range(rows):
             self.views.setRowStretch(r, 1)
         for index, camera in enumerate(active):
-            self.views.addWidget(camera, index // columns, index % columns)
+            if len(active) == 3 and columns == 2 and index == 2:
+                self.views.addWidget(camera, 1, 0, 1, 2)
+            else:
+                self.views.addWidget(camera, index // columns, index % columns)
             camera.show()
 
     def _show_steps(self):
@@ -199,6 +313,7 @@ class Dashboard(QWidget):
             step = steps[row] if row < len(steps) else {"status": "Pending", "time": None}
             for column, value in enumerate((name, step["status"], clock(step.get("time")) if step.get("time") else "--")):
                 item = QTableWidgetItem(value)
+                item.setToolTip(value)
                 if column == 1:
                     color = "#34d399" if value == "Done" else "#fbbf24" if value == "Unavailable" else "#9fb4cc"
                     item.setForeground(QColor(color))
@@ -283,13 +398,13 @@ class Dashboard(QWidget):
                             item.setIcon(QIcon(QPixmap.fromImage(image)))
                 self.entry_snaps.setItem(row, column, item)
 
-    def _banner(self):
+    def _banner(self, parent_layout=None):
         frame = QFrame()
         frame.setObjectName("instruction")
         frame.setStyleSheet("QFrame#instruction { background:#1f3550; "
                             "border:1px solid #365372; border-radius:10px; }")
         layout = QHBoxLayout(frame)
-        layout.setContentsMargins(16, 9, 16, 9)
+        layout.setContentsMargins(14, 7, 14, 7)
         layout.setSpacing(12)
         glyph = QLabel()
         glyph.setPixmap(icon("shield", "#2467d6", 24).pixmap(24))
@@ -297,7 +412,7 @@ class Dashboard(QWidget):
         self.instruction = QLabel()
         self.instruction.setWordWrap(True)
         self.instruction.setTextFormat(Qt.PlainText)
-        self.instruction.setStyleSheet("font-size:17px; color:#c9e0ff; font-weight:650;")
+        self.instruction.setStyleSheet("font-size:16px; color:#c9e0ff; font-weight:650;")
         self.instruction.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         layout.addWidget(self.instruction, 1)
         self.workflow = QLabel()
@@ -305,7 +420,7 @@ class Dashboard(QWidget):
                                     "border-radius:7px; font-size:11px; font-weight:700;")
         self.workflow.setTextFormat(Qt.PlainText)
         layout.addWidget(self.workflow, 0, Qt.AlignVCenter)
-        self.layout_main.addWidget(frame, 7)
+        (parent_layout if parent_layout is not None else self.layout_main).addWidget(frame)
 
     def _session_summary(self, parent):
         frame = QFrame()
@@ -392,7 +507,7 @@ class Dashboard(QWidget):
                 if name in self.cameras:
                     camera = self.cameras[name]
                     camera.visible = row['count'] if row['status'] == 'Live' else 0
-                    camera.diagnostic_text = f"{row['name']}: {row['count']} ROI persons" if row['status'] == 'Live' else f"{row['name']}: {row['status']}"
+                    camera.roi_diagnostic_text = f"{row['name']}: {row['count']} ROI persons" if row['status'] == 'Live' else f"{row['name']}: {row['status']}"
                     camera.repaint_views()
             combined = state.get("combined_session") or {}
             if combined:

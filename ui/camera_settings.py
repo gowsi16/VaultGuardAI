@@ -3,8 +3,9 @@ import re
 import subprocess
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtWidgets import (QButtonGroup, QFileDialog, QHBoxLayout, QInputDialog, QLabel, QMessageBox,
-                               QLineEdit, QPushButton, QStackedWidget, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QButtonGroup, QFileDialog, QFrame, QHBoxLayout, QInputDialog, QLabel,
+                               QLineEdit, QMessageBox, QPushButton, QScrollArea, QStackedWidget,
+                               QVBoxLayout, QWidget)
 
 from config import (RESOLUTIONS, _ENVIRONMENT, default_config, normalize_camera_url,
                     url_needs_protection, validate_config)
@@ -84,7 +85,13 @@ class CameraForm(QWidget):
         layout.setSpacing(14)
 
         source, body = panel("Camera source")
-        layout.addWidget(source, 4)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        scroll.setWidget(source)
+        layout.addWidget(scroll, 4)
 
         self.status = caption("Waiting for connection", True)
         body.addWidget(self.status)
@@ -207,7 +214,7 @@ class CameraForm(QWidget):
         regions, preview_body = panel("Live Preview & Monitoring Regions")
         self.editor = RoiEditor(name, cfg["roi"][name])
         preview_body.addWidget(self.editor, 1)
-        layout.addWidget(regions, 6)
+        layout.addWidget(regions, 7)
 
     @staticmethod
     def _load_secret(raw_value):
@@ -225,7 +232,7 @@ class CameraForm(QWidget):
             self.feedback.hide()
             self.feedback.clear()
             return
-        bg, fg = ("#fff0f0", "#bc2941") if error else ("#e8f8f1", "#047252")
+        bg, fg = ("#4b1d29", "#fecaca") if error else ("#173d34", "#9ce6bd")
         self.feedback.setStyleSheet(f"color:{fg}; background:{bg}; padding:8px 10px; border-radius:6px;")
         self.feedback.setText(message)
         self.feedback.show()
@@ -271,6 +278,7 @@ class CameraSettings(SettingsPage):
     test_requested = Signal(str, dict)
     connect_requested = Signal(str, dict)
     disconnect_requested = Signal(str)
+    preview_requested = Signal(str)
 
     def __init__(self, cfg, save, store=None):
         super().__init__(cfg, save, "Camera configuration",
@@ -290,7 +298,7 @@ class CameraSettings(SettingsPage):
             label = cfg["cameras"][name].get("name", name.title())
             page = CameraForm(name, cfg, zones=zones, assigned_zone=assigned.get(name))
             self._register_camera(name, label, page, i, select=(i == 0))
-        self.buttons.idClicked.connect(self.pages.setCurrentIndex)
+        self.buttons.idClicked.connect(self._switch_camera_tab)
 
         controls.addStretch()
         add = QPushButton("Add Camera")
@@ -305,6 +313,16 @@ class CameraSettings(SettingsPage):
         self.content.addWidget(self.pages, 1)
         self._synchronize(self.mode.isChecked())
 
+    def _switch_camera_tab(self, index):
+        self.pages.setCurrentIndex(index)
+        if self.cameras:
+            self.preview_requested.emit(self.current_camera())
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self.cameras:
+            self.preview_requested.emit(self.current_camera())
+
     def _zone_metadata(self):
         if self.store is None:
             return DEFAULT_ZONES, {}
@@ -316,8 +334,8 @@ class CameraSettings(SettingsPage):
         button = QPushButton(label)
         button.setMinimumSize(128, 34)
         button.setCheckable(True)
-        button.setStyleSheet("QPushButton:checked {background:#e5efff;border:1px solid #8db5ff;"
-                             "color:#194fb6;font-weight:600;}")
+        button.setStyleSheet("QPushButton:checked {background:#20365c;border:1px solid #8db5ff;"
+                             "color:#dbe7f5;font-weight:600;}")
         self.cameras[name] = page
         self.tab_buttons[name] = button
         index = self.pages.addWidget(page)
@@ -331,6 +349,7 @@ class CameraSettings(SettingsPage):
         page.disconnect_button.clicked.connect(lambda _=False, n=name: self.disconnect_camera(n))
         page.save_button.clicked.connect(self.submit)
         page.remove_button.clicked.connect(lambda _=False, n=name: self.remove_camera(n))
+        page.roi_button.clicked.connect(lambda _=False, n=name: self.preview_requested.emit(n))
         page.fields["name"].textChanged.connect(lambda text, n=name: self._update_tab_label(n, text))
 
     def _update_tab_label(self, name, text):
@@ -381,6 +400,8 @@ class CameraSettings(SettingsPage):
         except ValueError as exc:
             self.cameras[name].set_feedback(str(exc), error=True)
             return
+        page.editor.canvas.set_frame(None)
+        page.editor.canvas.set_status("Connecting", "Opening camera stream...")
         page.set_feedback("Connecting in background...")
         self.connect_requested.emit(name, cfg)
 
@@ -388,6 +409,7 @@ class CameraSettings(SettingsPage):
         name = name or self.current_camera()
         page = self.cameras[name]
         page.editor.canvas.set_frame(None)
+        page.editor.canvas.set_status("Disconnected", "")
         page.set_feedback("Disconnecting...")
         self.disconnect_requested.emit(name)
 
@@ -458,7 +480,7 @@ class CameraSettings(SettingsPage):
 
     def set_frame(self, name, frame):
         page = self.cameras.get(name)
-        if page and page.isVisible():
+        if page and (frame is None or name == self.current_camera() or page.isVisible()):
             page.editor.canvas.set_frame(frame)
 
     def set_camera(self, name, status, details):
@@ -466,10 +488,16 @@ class CameraSettings(SettingsPage):
         if not page:
             return
         page.status.setText("   •   ".join(filter(None, (status, details))))
-        if status in ("Live", "Disconnected", "Offline", "Disabled") and (
-            status == "Live" or page.feedback.text() in ("Connecting in background...", "Disconnecting...")
-        ):
+        page.editor.canvas.set_status(status, details)
+        if status == "Live":
             page.set_feedback("")
+        elif status in ("Offline", "Frozen"):
+            msg = f"{status}: {details}" if details else f"Camera stream {status.lower()}."
+            page.set_feedback(msg, error=True)
+        elif status in ("Disconnected", "Disabled"):
+            page.editor.canvas.set_frame(None)
+            if page.feedback.text() in ("Connecting in background...", "Disconnecting..."):
+                page.set_feedback("")
 
     def collect(self, result):
         result["system"]["video_mode"] = self.mode.isChecked()

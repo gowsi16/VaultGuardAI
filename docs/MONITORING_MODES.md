@@ -17,7 +17,7 @@ Choose a mode from the dropdown at the top of **Live Monitoring**, then click
 Unified Monitoring is the default. Enabled session owned readers start inventory
 automatically and resume it after a bounded reconnection. A reader failure leaves
 camera monitoring running and marks tag presence uncertain. Stop closes only
-session owned readers. Standalone controls in **RFID Monitor** remain available
+session owned readers. Standalone controls in **Configuration → RFID Setup** remain available
 for setup; a session owned reader displays **Controlled by Monitoring Session**.
 
 Monitoring session history records the exact mode, start and end times, duration,

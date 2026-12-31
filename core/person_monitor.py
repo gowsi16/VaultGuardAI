@@ -47,6 +47,7 @@ class PersonMonitor:
         self.session_events=[]
         self.session_evidence=[]
         self.camera_obs={}
+        self.authoritative_crossing_camera = None
         self.reload()
         with db.connect() as conn:
             active = conn.execute('SELECT DISTINCT journey_id FROM visits WHERE exit IS NULL').fetchall()
@@ -61,14 +62,24 @@ class PersonMonitor:
     def reload(self):
         self.rules.reload()
         if self.phase2:
-            self.rules.configured = [r for r in self.rules.configured if r['id'].startswith('phase2-') and r.get('availability') == 'Available']
+            self.rules.configured = [r for r in self.rules.configured
+                                     if (r['id'].startswith('phase2-') or r.get('primary'))
+                                     and r.get('availability') == 'Available']
         self.zones = {v['id']: v for v in self.store.configs('zones')}
         camera_configs = self.store.configs('configured_cameras')
-        self.cameras = {v['id']: v['zone_id'] for v in camera_configs if v.get('zone_id') and v.get('enabled',True)}
+        self.cameras = {v['id']: v['zone_id'] for v in camera_configs
+                        if v.get('zone_id') and v.get('enabled', True)
+                        and self.cfg.get('cameras', {}).get(v['id'], {}).get('type') != 'disabled'}
         self.counting = {v['id']: v.get('counts_crossings', True) for v in camera_configs}
         self.regions = self.store.configs('detection_regions')
         self.readers = {v['id']: v for v in self.store.configs('rfid_readers')}
         self.employees = {v['id']: v for v in self.store.configs('employees')}
+        doorway_candidates = [c for c, z in self.cameras.items()
+                              if self.zones.get(z, {}).get('zone_type') == 'vault_entrance']
+        if not doorway_candidates:
+            doorway_candidates = [c for c, z in self.cameras.items()
+                                  if self.zones.get(z, {}).get('zone_type') == 'vault_inside']
+        self.authoritative_crossing_camera = doorway_candidates[0] if doorway_candidates else None
         for camera, zone in self.cameras.items():
             if camera not in self.cfg['roi']:
                 continue
@@ -87,7 +98,7 @@ class PersonMonitor:
             self.crossing_config[camera] = signature
             self.crossings.pop(camera, None)
             role = self.zones.get(zone, {}).get('zone_type')
-            can_count = role in ('vault_entrance', 'branch_entrance') if self.phase2 else self.zones.get(zone, {}).get('vault')
+            can_count = (role == 'branch_entrance' or camera == self.authoritative_crossing_camera) if self.phase2 else self.zones.get(zone, {}).get('vault')
             if lines and (can_count or not self.phase2):
                 self.crossings[camera] = DirectionalLines(lines, self.cfg['system']['track_loss_seconds'],
                     self.cfg['system']['hysteresis'], self.cfg['system']['crossing_frames'],
@@ -372,7 +383,6 @@ class PersonMonitor:
                     p = self._journey(camera, raw, obs.time)
                     self.tracks[key] = p
                     self._capture(p, 'arrival', crop(obs.frame, box), obs.time)
-                    self.evaluate('person_detected', p, obs.time, obs.frame)
                 seen.add(key)
                 p['seen'] = obs.time
                 previous = p['point']
@@ -432,6 +442,7 @@ class PersonMonitor:
                         self.evaluate('id_card_visible' if kind=='card' else 'face_visible', p, obs.time, obs.frame)
                 if p['card_visible'] and p['face_visible'] and 'person_with_card' not in p['captured']:
                     self._capture(p, 'person_with_card', crop(obs.frame, box), obs.time)
+                self.evaluate('person_detected', p, obs.time, obs.frame)
                 self.evaluate('tick', p, obs.time, obs.frame)
             if camera in self.crossings and self.counting.get(camera, True):
                 crossing = self.crossings[camera]

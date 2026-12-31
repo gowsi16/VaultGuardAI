@@ -72,6 +72,7 @@ def about():
 class MainWindow(QMainWindow):
     export_requested = Signal(str, object, str)
     restart_requested = Signal()
+    settings_applied = Signal(dict)
 
     def __init__(self, root, cfg, db):
         super().__init__()
@@ -95,7 +96,7 @@ class MainWindow(QMainWindow):
         row.addLayout(main, 1)
         main.addWidget(self._header())
         self.stack = QStackedWidget()
-        self.stack.setContentsMargins(18, 14, 18, 14)
+        self.stack.setContentsMargins(10, 8, 10, 8)
         main.addWidget(self.stack, 1)
         self.live = Dashboard(cfg, self.open_evidence, db.directory, db.audit)
         self.live_page = QWidget()
@@ -277,14 +278,27 @@ class MainWindow(QMainWindow):
 
     def open_alerts(self):
         self.reports_tabs.setCurrentWidget(self.alerts_tabs)
+        self.navigate(2)
+        if getattr(self, '_alert_legacy', False):
+            self.alerts_tabs.setCurrentWidget(self.alerts)
+            self.alerts.refresh()
+            self.alerts.search.setText(getattr(self, '_alert_name', ''))
+            return
         self.alerts_tabs.setCurrentWidget(self.violations_history)
         self.violations_history.refresh()
-        self.navigate(2)
+        name = getattr(self, '_alert_name', '')
+        for row in range(self.violations_history.grid.rowCount()):
+            cell = self.violations_history.grid.item(row, 5)
+            if cell and cell.text() == name:
+                self.violations_history.grid.selectRow(row)
+                self.violations_history.detail()
+                return
         if self.violations_history.grid.rowCount():
             self.violations_history.grid.selectRow(0)
             self.violations_history.detail()
 
-    def show_live_alert(self, name):
+    def show_live_alert(self, name, legacy=False):
+        self._alert_name, self._alert_legacy = name, legacy
         self.live_alert_button.setText('Alerts: ' + str(getattr(self, '_alert_count', 0) + 1) + '  •  ' + name)
         self._alert_count = getattr(self, '_alert_count', 0) + 1
         self.live_alert_button.setStyleSheet('color:#fecaca;background:#4b1d29;border:1px solid #9f354b;')
@@ -329,6 +343,9 @@ class MainWindow(QMainWindow):
         for name in removed:
             self.live.remove_camera(name)
             self.camera_states.pop(name, None)
+        self.live.sync_cameras(self.cfg)
+        self.enterprise.regions.sync_cameras(self.cfg)
+        self.settings_applied.emit(deepcopy(self.cfg))
         if removed:
             self.update_health()
         for page in self.enterprise.config_pages:
@@ -390,15 +407,16 @@ class MainWindow(QMainWindow):
             self.export_requested.emit(kind, data, path)
 
     def set_camera(self, name, status, details):
-        if name not in self.cfg.get('cameras', {}):
+        if name in self.cfg.get('cameras', {}):
+            self.camera_states[name] = status
+        else:
             self.camera_states.pop(name, None)
-            self.update_health()
-            return
-        self.camera_states[name] = status
         if name in self.live.cameras:
             self.live.set_camera(name, status, details)
         if name in self.camera_page.cameras:
             self.camera_page.set_camera(name, status, details)
+        if hasattr(self, 'enterprise') and hasattr(self.enterprise, 'regions'):
+            self.enterprise.regions.set_camera_status(name, status, details)
         self.update_health()
 
     def set_model(self, name, status):
@@ -433,9 +451,13 @@ class MainWindow(QMainWindow):
 
     def clear_frame(self, name):
         self.camera_page.set_frame(name, None)
+        if hasattr(self, 'enterprise') and hasattr(self.enterprise, 'regions') and self.enterprise.regions.camera.currentText() == name:
+            self.enterprise.regions.canvas.set_frame(None)
 
     def set_frame(self, name, frame, overlays):
         if self.camera_page.isVisible():
             self.camera_page.set_frame(name, frame)
+        if hasattr(self, 'enterprise') and hasattr(self.enterprise, 'regions') and self.enterprise.regions.isVisible() and self.enterprise.regions.camera.currentText() == name:
+            self.enterprise.regions.canvas.set_frame(frame)
         if name in self.live.cameras:
             self.live.set_frame(name, frame, overlays)

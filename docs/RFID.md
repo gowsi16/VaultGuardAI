@@ -26,7 +26,7 @@ EPC and TID read path. The bridge reports TID and leaves EPC empty.
 2. Run `rfid_bridge\build.cmd` from the repository root. This uses the x86
    .NET Framework compiler at `%WINDIR%\Microsoft.NET\Framework\v4.0.30319`.
 3. Start the existing application with `python main.py`.
-4. In Configuration, create or select a reader. In RFID Monitor, set connection
+4. In **Configuration → RFID Setup**, create or select a reader. Set connection
    type to `cf81x`, enter the device IP and TCP port, save, then Connect and
    Start Inventory. `192.168.1.200:2022` is only an editable example.
 5. In Antenna Configuration, set enabled ports 1–8 and enter existing zone IDs

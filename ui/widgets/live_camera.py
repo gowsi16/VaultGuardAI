@@ -1,7 +1,10 @@
-"""Paint only the newest frame. Keep evidence pixels separate from the optional overlay."""
+"""Paint only the newest frame cleanly at native aspect ratio with optional fullscreen diagnostics."""
+import math
+
+import numpy as np
 from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, QSize, Qt
-from PySide6.QtGui import QColor, QImage, QLinearGradient, QPainter, QPainterPath, QPen, QPolygonF
-from PySide6.QtWidgets import QDialog, QFrame, QHBoxLayout, QLabel, QToolButton, QVBoxLayout, QWidget
+from PySide6.QtGui import QColor, QImage, QKeySequence, QLinearGradient, QPainter, QPainterPath, QPen, QPolygonF, QShortcut
+from PySide6.QtWidgets import QDialog, QFrame, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QToolButton, QVBoxLayout, QWidget
 
 from ui.icons import icon
 
@@ -11,9 +14,21 @@ class Viewport(QWidget):
         super().__init__()
         self.source = source
         self.diagnostic = diagnostic
-        self.setMinimumHeight(100)
+        self.fill_mode = "fit"
+        self.setMinimumSize(180, 110)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.camera = icon("camera", "#97aec9", 36).pixmap(36)
         self.people = icon("users", "#e6efff", 16).pixmap(16)
+
+    def set_fill_mode(self, mode):
+        self.fill_mode = "fill" if mode == "fill" else "fit"
+        self.update()
+
+    def _image_rect(self, image):
+        mode = Qt.KeepAspectRatioByExpanding if (self.diagnostic and self.fill_mode == "fill") else Qt.KeepAspectRatio
+        rect = QRect(QPoint(), image.size().scaled(self.size(), mode))
+        rect.moveCenter(self.rect().center())
+        return rect
 
     def mouseDoubleClickEvent(self, event):
         if not self.diagnostic and event.button() == Qt.LeftButton:
@@ -25,9 +40,11 @@ class Viewport(QWidget):
     def paintEvent(self, event):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        mask = QPainterPath()
-        mask.addRoundedRect(QRectF(0, -10, self.width(), self.height() + 10), 10, 10)
-        p.setClipPath(mask)
+        p.setRenderHint(QPainter.SmoothPixmapTransform, True)
+        if not self.diagnostic:
+            mask = QPainterPath()
+            mask.addRoundedRect(QRectF(0, -10, self.width(), self.height() + 10), 10, 10)
+            p.setClipPath(mask)
         grad = QLinearGradient(0, 0, self.width(), self.height())
         grad.setColorAt(0, QColor("#1e334e"))
         grad.setColorAt(1, QColor("#0e1c31"))
@@ -36,8 +53,7 @@ class Viewport(QWidget):
         if image.isNull():
             self._empty(p)
         else:
-            rect = QRect(QPoint(), image.size().scaled(self.size(), Qt.KeepAspectRatio))
-            rect.moveCenter(self.rect().center())
+            rect = self._image_rect(image)
             p.drawImage(rect, image)
             if self.source.overlay.isChecked() or self.diagnostic:
                 self._boxes(p, rect)
@@ -49,7 +65,7 @@ class Viewport(QWidget):
                     else self.source.status.text().replace('●', '').strip())
             pill = QRect(12, self.height() - 37, p.fontMetrics().horizontalAdvance(text) + 44, 26)
             p.setPen(Qt.NoPen)
-            p.setBrush(QColor(6, 18, 36, 175))
+            p.setBrush(QColor(6, 18, 36, 185))
             p.drawRoundedRect(pill, 6, 6)
             p.drawPixmap(pill.x() + 9, pill.y() + 5, self.people)
             p.setPen(Qt.white)
@@ -57,7 +73,6 @@ class Viewport(QWidget):
         p.end()
 
     def _empty(self, p):
-        # An intentionally empty screen cannot be mistaken for a live image.
         center = self.rect().center()
         p.setPen(QPen(QColor(146, 178, 221, 14), 1))
         for x in range(center.x() % 42, self.width(), 42):
@@ -75,19 +90,62 @@ class Viewport(QWidget):
 
     def _boxes(self, painter, rect):
         painter.save()
-        painter.setClipRect(rect, Qt.IntersectClip)
-        sx = rect.width() / self.source.frame_size[0]
-        sy = rect.height() / self.source.frame_size[1]
+        clip_rect = rect.intersected(self.rect()) if self.diagnostic else rect
+        painter.setClipRect(clip_rect, Qt.IntersectClip)
+        sx = rect.width() / max(1, self.source.frame_size[0])
+        sy = rect.height() / max(1, self.source.frame_size[1])
+        roi_colors = {
+            'outside': '#58b3ff',
+            'door': '#bea8ff',
+            'transition': '#ffbe55',
+            'inside': '#5eeac0',
+            'entrance': '#38bdf8',
+            'presentation': '#5eeac0',
+            'entry_line': '#4ce0b3',
+            'exit_line': '#ff9f43',
+            'line': '#ffd165',
+            'direction': '#ffd165',
+            'ignored': '#ff8290',
+            'exclusion': '#ff8290',
+            'restricted': '#f87171',
+        }
+        line_kinds = {'line', 'entry_line', 'exit_line', 'direction'}
         for region in self.source.regions if self.diagnostic else ():
-            points = QPolygonF([QPointF(rect.x() + x * rect.width(), rect.y() + y * rect.height()) for x, y in region['points']])
-            painter.setPen(QPen(QColor('#ffd165'), 2))
-            painter.setBrush(Qt.NoBrush)
+            raw_pts = region.get('points') or ()
+            if not raw_pts:
+                continue
+            kind = region.get('kind', 'roi')
+            color = QColor(roi_colors.get(kind, '#ffd165'))
+            points = QPolygonF([QPointF(rect.x() + x * rect.width(), rect.y() + y * rect.height()) for x, y in raw_pts])
+            painter.setPen(QPen(color, 2.2))
+            fill = QColor(color)
+            fill.setAlpha(28)
+            painter.setBrush(fill if len(points) >= 3 else Qt.NoBrush)
             if len(points) == 2:
-                painter.drawLine(points[0], points[1])
+                p0, p1 = points[0], points[1]
+                painter.drawLine(p0, p1)
+                if kind in line_kinds:
+                    dx, dy = p1.x() - p0.x(), p1.y() - p0.y()
+                    seg_len = math.hypot(dx, dy)
+                    if seg_len > 4.0:
+                        nx, ny = -dy / seg_len, dx / seg_len
+                        if region.get('reverse'):
+                            nx, ny = -nx, -ny
+                        mid = QPointF((p0.x() + p1.x()) / 2.0, (p0.y() + p1.y()) / 2.0)
+                        tip = QPointF(mid.x() + nx * 30.0, mid.y() + ny * 30.0)
+                        painter.drawLine(mid, tip)
+                        angle = math.atan2(ny, nx)
+                        painter.drawPolyline(QPolygonF([
+                            QPointF(tip.x() - 10 * math.cos(angle - 0.45), tip.y() - 10 * math.sin(angle - 0.45)),
+                            tip,
+                            QPointF(tip.x() - 10 * math.cos(angle + 0.45), tip.y() - 10 * math.sin(angle + 0.45)),
+                        ]))
+                        dir_text = {'entry_line': 'ENTRY', 'exit_line': 'EXIT'}.get(kind, 'CROSS')
+                        painter.drawText(QRectF(tip.x() - 36, tip.y() - 20, 72, 18), Qt.AlignCenter, dir_text)
             elif len(points) >= 3:
                 painter.drawPolygon(points)
-            if points:
-                painter.drawText(points[0], region['kind'])
+            painter.drawText(QPointF(points[0].x() + 6, max(rect.top() + 16, points[0].y() - 6)), str(kind))
+
         colors = {'person': QColor('#52e5bb'), 'card': QColor('#38bdf8'), 'face': QColor('#a78bfa')}
         for entry in self.source.boxes:
             x1, y1, x2, y2, label = entry[:5]
@@ -96,6 +154,7 @@ class Viewport(QWidget):
                 continue
             box = QRectF(rect.x() + x1 * sx, rect.y() + y1 * sy, (x2 - x1) * sx, (y2 - y1) * sy)
             color = colors.get(kind, colors['person'])
+            painter.setBrush(Qt.NoBrush)
             painter.setPen(QPen(color, 2))
             painter.drawRect(box)
             if self.diagnostic:
@@ -125,24 +184,27 @@ class LiveCamera(QFrame):
     def __init__(self, title, overlay):
         super().__init__()
         self.setObjectName("card")
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.title = title
         self._frame = None
         self.image = QImage()
-        self.frame_size=(1,1)
-        self.preview_size=(1280,720)
+        self.frame_size = (1, 1)
+        self.preview_size = (0, 0)
         self.boxes = []
         self.regions = []
         self.visible = 0
         self.empty_text = "Connecting to camera"
         self.diagnostic_text = ""
+        self.roi_diagnostic_text = ""
+        self.workflow_diagnostic_text = ""
         self.expanded = None
         self.expanded_info = None
         layout = QVBoxLayout(self)
         layout.setContentsMargins(1, 1, 1, 1)
         layout.setSpacing(0)
         header = QHBoxLayout()
-        header.setContentsMargins(14, 6, 10, 6)
-        header.setSpacing(7)
+        header.setContentsMargins(10, 4, 8, 4)
+        header.setSpacing(6)
         label = QLabel(title)
         label.setStyleSheet("font-weight: 650; font-size: 12px; letter-spacing: 0.6px;")
         header.addWidget(label)
@@ -152,7 +214,7 @@ class LiveCamera(QFrame):
         header.addWidget(self.status, 0, Qt.AlignVCenter)
         self.overlay = _tool("layers", "Show detection boxes")
         self.overlay.setCheckable(True)
-        self.overlay.setChecked(True)
+        self.overlay.setChecked(bool(overlay))
         self.overlay.hide()
         self.overlay.toggled.connect(self.repaint_views)
         header.addWidget(self.overlay)
@@ -162,11 +224,12 @@ class LiveCamera(QFrame):
         self.viewport = Viewport(self)
         layout.addLayout(header)
         layout.addWidget(self.viewport, 1)
-        self.info=QLabel()
+        self.info = QLabel()
         self.info.setTextFormat(Qt.PlainText)
         self.info.setWordWrap(True)
-        self.info.setStyleSheet('color:#c8d8eb;padding:5px;font-size:11px;')
-        self.info.hide();layout.addWidget(self.info)
+        self.info.setStyleSheet('color:#c8d8eb;padding:4px 8px;font-size:11px;')
+        self.info.hide()
+        layout.addWidget(self.info)
         self.set_status("Connecting", "")
 
     def set_status(self, status, details):
@@ -190,23 +253,27 @@ class LiveCamera(QFrame):
         self.repaint_views()
 
     def set_frame(self, frame, boxes):
-        # Retain one immutable numpy buffer while the GUI thread paints its QImage view.
+        if frame is None:
+            self.image = QImage()
+            self._frame = None
+            self.boxes = []
+            self.repaint_views()
+            return
         if not frame.flags.c_contiguous:
-            frame = frame.copy()
+            frame = np.ascontiguousarray(frame)
         h, w = frame.shape[:2]
-        self.frame_size=(w,h)
-        self.image = QImage(frame.data, w, h, frame.strides[0], QImage.Format_BGR888)
+        self.frame_size = (w, h)
+        self.image = QImage(frame.data, w, h, frame.strides[0], QImage.Format_BGR888).copy()
         self._frame = frame
-        if w>self.preview_size[0] or h>self.preview_size[1]:
-            self.image=self.image.scaled(*self.preview_size,Qt.KeepAspectRatio,Qt.FastTransformation)
-            self._frame=None
         self.boxes = boxes or []
         self.repaint_views()
 
     def _diagnostic_summary(self):
         details = self.toolTip() or "Live stream"
-        diag = self.diagnostic_text or "No active tracked persons"
-        return f"Camera: {self.title}  •  {self.status.text()}  •  {details}\n{diag}"
+        res = f"{self.frame_size[0]}×{self.frame_size[1]}" if not self.image.isNull() else "--"
+        parts = [p for p in (self.workflow_diagnostic_text or self.diagnostic_text, self.roi_diagnostic_text) if p]
+        diag = "  |  ".join(parts) if parts else "No active tracked persons"
+        return f"Camera: {self.title}  •  {self.status.text()}  •  {res}  •  {details}\n{diag}"
 
     def repaint_views(self):
         self.viewport.update()
@@ -220,21 +287,47 @@ class LiveCamera(QFrame):
         dialog.setWindowTitle(f"{self.title} — Diagnostic View")
         layout = QVBoxLayout(dialog)
         layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
         bar = QHBoxLayout()
-        bar.setContentsMargins(16, 5, 16, 5)
+        bar.setContentsMargins(16, 6, 16, 6)
+        bar.setSpacing(8)
         bar.addWidget(QLabel(f"{self.title} (Diagnostic Fullscreen)"))
         bar.addStretch()
+
+        self.expanded = Viewport(self, diagnostic=True)
+
+        fit_btn = QPushButton("Fit")
+        fit_btn.setCheckable(True)
+        fit_btn.setChecked(True)
+        fill_btn = QPushButton("Fill")
+        fill_btn.setCheckable(True)
+
+        def _set_mode(mode):
+            fit_btn.blockSignals(True)
+            fill_btn.blockSignals(True)
+            fit_btn.setChecked(mode == "fit")
+            fill_btn.setChecked(mode == "fill")
+            fit_btn.blockSignals(False)
+            fill_btn.blockSignals(False)
+            if self.expanded is not None:
+                self.expanded.set_fill_mode(mode)
+
+        fit_btn.clicked.connect(lambda: _set_mode("fit"))
+        fill_btn.clicked.connect(lambda: _set_mode("fill"))
+        bar.addWidget(fit_btn)
+        bar.addWidget(fill_btn)
+
         close = _tool("close", "Close full screen (Esc)")
         close.clicked.connect(dialog.reject)
         bar.addWidget(close)
         layout.addLayout(bar)
-        self.expanded = Viewport(self, diagnostic=True)
         layout.addWidget(self.expanded, 1)
         self.expanded_info = QLabel(self._diagnostic_summary())
         self.expanded_info.setTextFormat(Qt.PlainText)
         self.expanded_info.setWordWrap(True)
         self.expanded_info.setStyleSheet("background:#0f1e30;color:#c8d8eb;padding:8px 16px;font-size:12px;")
         layout.addWidget(self.expanded_info)
+        QShortcut(QKeySequence(Qt.Key_Escape), dialog, dialog.reject)
         dialog.showFullScreen()
         dialog.exec()
         self.expanded = None
